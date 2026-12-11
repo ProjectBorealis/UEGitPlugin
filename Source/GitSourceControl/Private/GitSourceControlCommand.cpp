@@ -17,6 +17,8 @@ FGitSourceControlCommand::FGitSourceControlCommand(const TSharedRef<class ISourc
 	, bCancelled(0)
 	, bCommandSuccessful(false)
 	, bAutoDelete(true)
+	, bResultsReturned(false)
+	, bPausedBackgroundRefresh(false)
 	, Concurrency(EConcurrency::Synchronous)
 {
 	// cache the providers settings here
@@ -76,6 +78,7 @@ ECommandResult::Type FGitSourceControlCommand::ReturnResults()
 
 	// run the completion delegate if we have one bound
 	ECommandResult::Type Result = bCancelled ? ECommandResult::Cancelled : (bCommandSuccessful ? ECommandResult::Succeeded : ECommandResult::Failed);
+	bResultsReturned = true;
 	OperationCompleteDelegate.ExecuteIfBound(Operation, Result);
 
 	return Result;

@@ -34,6 +34,17 @@
 #include "UObject/ObjectSaveContext.h"
 #endif
 
+#include "Algo/RemoveIf.h"
+
+#include "GitBackgroundLock.h"
+#include "GitServiceHttp.h"
+#include "GitSourceControlOperations.h"
+#define GIT_SYNC_LOOP_HAS_HTTP_THREAD_COMPLETION (ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4))
+#if !GIT_SYNC_LOOP_HAS_HTTP_THREAD_COMPLETION
+#include "HttpManager.h"
+#include "HttpModule.h"
+#endif
+
 #include "UObject/Package.h"
 
 #define LOCTEXT_NAMESPACE "GitSourceControl"
@@ -53,6 +64,9 @@ void FGitSourceControlProvider::Init(bool bForceConnection)
 
 		CheckGitAvailability();
 	}
+
+	// Handles failed background locks on the game thread, and lets requests run again after a Close
+	GitBackgroundLock::Start();
 
 #if ENGINE_MAJOR_VERSION == 5
 	UPackage::PackageSavedWithContextEvent.AddStatic(&GitSourceControlUtils::UpdateFileStagingOnSaved);
@@ -186,8 +200,11 @@ void FGitSourceControlProvider::CheckRepositoryStatus()
 			TUniqueFunction<void()> SuccessFunc = [States, this]()
 			{
 				TMap<const FString, FGitState> Results;
+				TArray<FString> StatusErrorMessages;
+
 				if (GitSourceControlUtils::CollectNewStates(States, Results))
 				{
+					GitSourceControlUtils::RefreshLocks(FGitSourceControlModule::GetEmptyStringArray(), PathToRepositoryRoot, PathToGitBinary, StatusErrorMessages, Results);
 					GitSourceControlUtils::UpdateCachedStates(Results);
 				}
 				Runner = new FGitSourceControlRunner();
@@ -252,6 +269,22 @@ int32 FGitSourceControlProvider::GetNumLastErrors() const
 
 void FGitSourceControlProvider::Close()
 {
+	// [DIVERGENCE] A background lock still running would otherwise outlive the provider, or the module once it unloads.
+	// Cancelling its request ends it quickly, so wait for it to finish rather than for a fixed time.
+	GitBackgroundLock::BeginShutdown();
+	while (GitBackgroundLock::NumRunningLocks() > 0)
+	{
+#if !GIT_SYNC_LOOP_HAS_HTTP_THREAD_COMPLETION
+		if (GitServiceHttp::IsRequestInFlight())
+		{
+			FHttpModule::Get().GetHttpManager().Tick(0.0f);
+		}
+#endif
+		FPlatformProcess::Sleep(0.01f);
+	}
+	GitBackgroundLock::ForgetLocks();
+	// [END DIVERGENCE]
+
 	// clear the cache
 	StateCache.Empty();
 	// Remove all extensions to the "Revision Control" menu in the Editor Toolbar
@@ -263,6 +296,7 @@ void FGitSourceControlProvider::Close()
 	UserEmail.Empty();
 	if (Runner)
 	{
+		Runner->CancelCurrentRefresh(); 
 		delete Runner;
 		Runner = nullptr;
 	}
@@ -486,6 +520,19 @@ ECommandResult::Type FGitSourceControlProvider::Execute( const FSourceControlOpe
 	Command->Files = AbsoluteFiles;
 	Command->OperationCompleteDelegate = InOperationCompleteDelegate;
 
+	// A background refresh that started before this operation would land after it with a stale status snapshot,
+	// stomping our results. Cancel it and hold off new ones until this command's states have been applied.
+	if (Worker->DoesMutate())
+	{
+		++LockStateGeneration;
+		if (Runner != nullptr)
+		{
+			Runner->Pause();
+			Runner->CancelCurrentRefresh();
+			Command->bPausedBackgroundRefresh = true;
+		}
+	}
+	Command->LockStateGenerationAtIssue = LockStateGeneration.load();
 #if ENGINE_MAJOR_VERSION == 5
 	TSharedPtr<FGitSourceControlChangelist, ESPMode::ThreadSafe> ChangelistPtr = StaticCastSharedPtr<FGitSourceControlChangelist>(InChangelist);
 	Command->Changelist = ChangelistPtr ? ChangelistPtr.ToSharedRef().Get() : FGitSourceControlChangelist();
@@ -560,7 +607,10 @@ bool FGitSourceControlProvider::UsesLocalReadOnlyState() const
 
 bool FGitSourceControlProvider::UsesChangelists() const
 {
-	return true;
+	// [DIVERGENCE]	TECH-296 Disable the "View Changes" button from Source Control menu
+	//return true;
+	return false;
+	// [END DIVERGENCE]
 }
 
 bool FGitSourceControlProvider::UsesCheckout() const
@@ -577,7 +627,9 @@ bool FGitSourceControlProvider::UsesFileRevisions() const
 #if ENGINE_MINOR_VERSION >= 8
 TOptional<bool> FGitSourceControlProvider::HasChangesToSync() const
 {
-	return TOptional<bool>();
+	// [DIVERGENCE]
+	return GitSourceControlUtils::IsAtLatestRevision(PathToGitBinary, PathToRepositoryRoot);
+	// [END DIVERGENCE]
 }
 
 TOptional<bool> FGitSourceControlProvider::HasChangesToCheckIn() const
@@ -587,7 +639,9 @@ TOptional<bool> FGitSourceControlProvider::HasChangesToCheckIn() const
 #else
 TOptional<bool> FGitSourceControlProvider::IsAtLatestRevision() const
 {
-	return TOptional<bool>();
+	// [DIVERGENCE]
+	return GitSourceControlUtils::IsAtLatestRevision(PathToGitBinary, PathToRepositoryRoot);
+	// [END DIVERGENCE]
 }
 
 TOptional<int> FGitSourceControlProvider::GetNumLocalChanges() const
@@ -605,7 +659,10 @@ bool FGitSourceControlProvider::AllowsDiffAgainstDepot() const
 
 bool FGitSourceControlProvider::UsesUncontrolledChangelists() const
 {
-	return true;
+	// [DIVERGENCE]	TECH-296 Disable the "View Changes" button from Source Control menu
+	//return true;
+	return false;
+	// [END DIVERGENCE]
 }
 
 bool FGitSourceControlProvider::UsesSnapshots() const
@@ -671,6 +728,18 @@ void FGitSourceControlProvider::OutputCommandMessages(const FGitSourceControlCom
 	}
 }
 
+void FGitSourceControlProvider::ResumeBackgroundRefresh(FGitSourceControlCommand& InCommand)
+{
+	if (InCommand.bPausedBackgroundRefresh)
+	{
+		InCommand.bPausedBackgroundRefresh = false;
+		if (Runner)
+		{
+			Runner->Resume();
+		}
+	}
+}
+
 void FGitSourceControlProvider::UpdateRepositoryStatus(const class FGitSourceControlCommand& InCommand)
 {
 	// For all operations running UpdateStatus, get Commit information:
@@ -679,6 +748,16 @@ void FGitSourceControlProvider::UpdateRepositoryStatus(const class FGitSourceCon
 		CommitId = InCommand.CommitId;
 		CommitSummary = InCommand.CommitSummary;
 	}
+}
+
+bool FGitSourceControlProvider::DoesStatusBranchPatternAtHierarchyIndexEndWithAWildcard(const int32 Index) const
+{
+	if (!StatusBranchNamePatternsInternal.IsValidIndex(Index))
+	{
+		return false;
+	}
+
+	return StatusBranchNamePatternsInternal[Index].EndsWith(TEXT("*"));
 }
 
 void FGitSourceControlProvider::Tick()
@@ -702,23 +781,31 @@ void FGitSourceControlProvider::Tick()
 			// Remove command from the queue
 			CommandQueue.RemoveAt(CommandIndex);
 
+			// Cancelled commands may hold stale states (e.g. a background refresh cancelled by a mutating operation), so don't apply them
 			if (!Command.IsCanceled())
 			{
 				// Update repository status on UpdateStatus operations
 				UpdateRepositoryStatus(Command);
-			}
 
-			// let command update the states of any files
-			bStatesUpdated |= Command.Worker->UpdateStates();
+				// let command update the states of any files
+				bStatesUpdated |= Command.Worker->UpdateStates();
+			}
+			// Snapshots taken before this point predate the mutation's results.
+			if (Command.Worker->DoesMutate())
+			{
+				++LockStateGeneration;
+			}
 
 			// dump any messages to output log
 			OutputCommandMessages(Command);
 
-			// run the completion delegate callback if we have one bound
-			if (!Command.IsCanceled())
+			// run the completion delegate callback if we have one bound, unless a cancelled synchronous command already did
+			if (!Command.bResultsReturned)
 			{
 				Command.ReturnResults();
 			}
+
+			ResumeBackgroundRefresh(Command);
 
 			// commands that are left in the array during a tick need to be deleted
 			if(Command.bAutoDelete)
@@ -731,7 +818,7 @@ void FGitSourceControlProvider::Tick()
 			// of the command queue (which can happen in the completion delegate)
 			break;
 		}
-		else if (Command.bCancelled)
+		else if (Command.bCancelled && !Command.bAutoDelete)
 		{
 			// If this was a synchronous command, set it free so that it will be deleted automatically
 			// when its (still running) thread finally finishes
@@ -745,6 +832,13 @@ void FGitSourceControlProvider::Tick()
 	if (bStatesUpdated)
 	{
 		OnSourceControlStateChanged.Broadcast();
+	}
+	if (bRefreshAfterStaleState)
+	{
+		if (TryStartBackgroundRefresh())
+		{
+			bRefreshAfterStaleState = false;
+		}
 	}
 }
 
@@ -815,6 +909,15 @@ ECommandResult::Type FGitSourceControlProvider::ExecuteSynchronousCommand(FGitSo
 			// Tick the command queue and update progress.
 			Tick();
 
+			// [DIVERGENCE] Before 5.4 HTTP requests only complete when the HTTP manager ticks on the game thread, which this loop blocks
+#if !GIT_SYNC_LOOP_HAS_HTTP_THREAD_COMPLETION
+			if (GitServiceHttp::IsRequestInFlight())
+			{
+				FHttpModule::Get().GetHttpManager().Tick(0.0f);
+			}
+#endif
+			// [END DIVERGENCE]
+
 			if (i >= 20) {
 				Progress.Tick();
 				i = 0;
@@ -870,7 +973,9 @@ ECommandResult::Type FGitSourceControlProvider::IssueCommand(FGitSourceControlCo
 		OutputCommandMessages(InCommand);
 
 		// Callback now if present. When asynchronous, this callback gets called from Tick().
-		return InCommand.ReturnResults();
+		const ECommandResult::Type Result = InCommand.ReturnResults();
+		ResumeBackgroundRefresh(InCommand);
+		return Result;
 	}
 }
 
@@ -899,71 +1004,99 @@ void FGitSourceControlProvider::RegisterStateBranches(const TArray<FString>& Bra
 	StatusBranchNamePatternsInternal = BranchNames;
 }
 
+void FGitSourceControlProvider::GetStatusBranchesAtHierarchyIndex(int32 HierarchyIndex, TSet<FString>& OutBranches) const
+{
+	if (!StatusBranchNamePatternsInternal.IsValidIndex(HierarchyIndex))
+	{
+		return;
+	}
+
+	TArray<FString> Matches;
+	GitSourceControlUtils::GetRemoteBranchesWildcard(PathToGitBinary, PathToRepositoryRoot, StatusBranchNamePatternsInternal[HierarchyIndex], Matches);
+	for (const FString& Match : Matches)
+	{
+		FString Trimmed = Match.TrimStartAndEnd();
+		// Higher index wildcard matches could be broad 'catch all' type matches, and can include branches from lower states
+		// filter out any branches which would be matched by a lower index
+		if (GetStateBranchIndex(Trimmed) != HierarchyIndex)
+		{
+			continue;
+		}
+		// Git branch --remotes can return a synthetic "origin/HEAD -> origin/main" entry — skip it.
+		if (!Trimmed.StartsWith("origin/HEAD"))
+		{
+			OutBranches.Add(Trimmed);
+		}
+	}
+}
+
+int32 FGitSourceControlProvider::GetStatusBranchHierarchyIndex(const FString& BranchNameToCheck) const
+{
+	// Each entry in StatusBranchNamePatternsInternal is a wildcard pattern representing one level of the branch hierarchy.
+	// Pattern 0 = most stable (e.g. release branches), higher indices = less stable (e.g. feature branches).
+	// We return the index of the first pattern that the branch name matches.
+	for (int32 i = 0; i < StatusBranchNamePatternsInternal.Num(); i++)
+	{
+		if (BranchNameToCheck.MatchesWildcard(StatusBranchNamePatternsInternal[i]))
+		{
+			return i;
+		}
+	}
+	return INDEX_NONE;
+}
+
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 7
 bool FGitSourceControlProvider::GetStateBranchAtIndex(int32 BranchIndex, FString& OutBranchName) const
 {
-	auto StatusBranchNames = GetStatusBranchNames();
-
-	if (StatusBranchNames.IsValidIndex(BranchIndex))
+	TSet<FString> BranchNames;
+	GetStatusBranchesAtHierarchyIndex(BranchIndex, BranchNames);
+	if (BranchNames.Num() == 0)
 	{
-		OutBranchName = StatusBranchNames[BranchIndex];
-		return true;
+		return false;
 	}
-	return false;
+	
+	ensure(BranchNames.Num() == 1);
+	OutBranchName = *BranchNames.begin();
+	return true;
 }
 #endif
 
 int32 FGitSourceControlProvider::GetStateBranchIndex(const FString& StateBranchName) const
 {
-	// How do state branches indices work?
-	// Order matters. Lower values are lower in the hierarchy, i.e., changes from higher branches get automatically merged down.
-	// The higher branch is, the stabler it is, and has changes manually promoted up.
+	// How do state branch indices work?
+	// Index 0 = most stable (e.g. release branches). Higher indices = less stable (e.g. feature branches).
+	// Each entry in StatusBranchNamePatternsInternal is a wildcard pattern defining one level, so multiple
+	// concrete branches (e.g. origin/release/1.0 and origin/release/2.0) can share the same hierarchy level.
+	// Changes are promoted upward (toward lower indices) manually, and automatically merged down (toward higher indices).
 
-	// Check if we are checking the index of the current branch
 	// UE uses FEngineVersion for the current branch name because of UEGames setup, but we want to handle otherwise for Git repos.
-	auto StatusBranchNames = GetStatusBranchNames();
 	if (StateBranchName == FEngineVersion::Current().GetBranch())
 	{
-		const int32 CurrentBranchStatusIndex = StatusBranchNames.IndexOfByKey(BranchName);
-		const bool bCurrentBranchInStatusBranches = CurrentBranchStatusIndex != INDEX_NONE;
-		// If the user's current branch is tracked as a status branch, give the proper index
-		if (bCurrentBranchInStatusBranches)
+		const int32 CurrentBranchHierarchyIndex = GetStatusBranchHierarchyIndex(BranchName);
+		if (CurrentBranchHierarchyIndex != INDEX_NONE)
 		{
-			return CurrentBranchStatusIndex;
+			return CurrentBranchHierarchyIndex;
 		}
-		// If the current branch is not a status branch, make it the highest branch
-		// This is semantically correct, since if a branch is not marked as a status branch
-		// it merges changes in a similar fashion to the highest status branch, i.e. manually promotes them
-		// based on the user merging those changes in. and these changes always get merged from even the highest point
-		// of the stream. i.e, promoted/stable changes are always up for consumption by this branch.
+		// If the current branch is not a status branch, treat it as the highest branch.
+		// It merges changes in a similar fashion to the highest status branch — manually promoting them
+		// based on the user merging those changes in — and promoted/stable changes are always up for consumption.
 		return INT32_MAX;
 	}
 
-	// If we're not checking the current branch, then we don't need to do special handling.
-	// If it is not a status branch, there is no message
-	return StatusBranchNames.IndexOfByKey(StateBranchName);
+	return GetStatusBranchHierarchyIndex(StateBranchName);
+}
+// guard against the runner being deleted, which only the provider can do
+bool FGitSourceControlProvider::TryStartBackgroundRefresh()
+{
+	return Runner && Runner->TryStartRefresh();
 }
 
-TArray<FString> FGitSourceControlProvider::GetStatusBranchNames() const
+void FGitSourceControlProvider::OnBackgroundRefreshComplete(const FSourceControlOperationRef& InOperation, ECommandResult::Type InResult)
 {
-	TArray<FString> StatusBranches;
-	if (PathToGitBinary.IsEmpty() || PathToRepositoryRoot.IsEmpty())
-		return StatusBranches;
-	
-	for (int i = 0; i < StatusBranchNamePatternsInternal.Num(); i++)
+	if (Runner)
 	{
-		TArray<FString> Matches;
-		bool bResult = GitSourceControlUtils::GetRemoteBranchesWildcard(PathToGitBinary, PathToRepositoryRoot, StatusBranchNamePatternsInternal[i], Matches);
-		if (bResult && Matches.Num() > 0)
-		{
-			for (int j = 0; j < Matches.Num(); j++)
-			{
-				StatusBranches.Add(Matches[j].TrimStartAndEnd());	
-			}
-		}
+		Runner->OnSourceControlOperationComplete(InOperation, InResult);
 	}
-	
-	return StatusBranches;
 }
 
 #undef LOCTEXT_NAMESPACE

@@ -39,24 +39,27 @@ private:
 
 struct FGitVersion;
 
-class FGitLockedFilesCache
-{
-public:
-	static FDateTime LastUpdated;
-
- static const TMap<FString, FString>& GetLockedFiles() { return LockedFiles; }
- static void SetLockedFiles(const TMap<FString, FString>& newLocks);
- static void AddLockedFile(const FString& filePath, const FString& lockUser);
- static void RemoveLockedFile(const FString& filePath);
-
-private:
- static void OnFileLockChanged(const FString& filePath, const FString& lockUser, bool locked);
- // update local read/write state when our own lock statuses change
-	static TMap<FString, FString> LockedFiles;
-};
-
 namespace GitSourceControlUtils
 {
+	/**
+	 * Parse informations on a file locked with Git LFS
+	 *
+	 * Examples output of "git lfs locks":
+	Content\ThirdPersonBP\Blueprints\ThirdPersonCharacter.uasset    SRombauts       ID:891
+	Content\ThirdPersonBP\Blueprints\ThirdPersonCharacter.uasset                    ID:891
+	Content\ThirdPersonBP\Blueprints\ThirdPersonCharacter.uasset    ID:891
+	 */
+	class FGitLfsLocksParser
+	{
+	public:
+		FGitLfsLocksParser(const FString& InRepositoryRoot, const FString& InStatus, const bool bAbsolutePaths = true);
+
+		// Filename on disk
+		FString LocalFilename;
+		// Name of user who has file locked
+		FString LockUser;
+	};
+
 	/**
 		*  Returns an updated repo root if all selected files are in a plugin subfolder, and the plugin subfolder is a git repo
 		*  This supports the case where each plugin is a sub module
@@ -336,7 +339,15 @@ TArray<FString> AbsoluteFilenames(const TArray<FString>& InFileNames, const FStr
  */
 void RemoveRedundantErrors(FGitSourceControlCommand& InCommand, const FString& InFilter);
 
-	bool RunLFSCommand(const FString& InCommand, const FString& InRepositoryRoot, const FString& GitBinaryFallback, const TArray<FString>& InParameters, const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages);
+bool RunLFSCommand(const FString& InCommand, const FString& InRepositoryRoot, const FString& GitBinaryFallback, const TArray<FString>& InParameters, const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages);
+
+// [DIVERGENCE]
+/**
+ * Locks or unlocks files in one request through GitLfsCache's locks/batch when the LFS endpoint offers it, else runs
+ * git lfs lock / unlock as before. True only when every file succeeded, like the git lfs command.
+ */
+bool RunLfsLockOperation(bool bInLock, const FString& InRepositoryRoot, const FString& InPathToGitBinary, const TArray<FString>& InRelativeFiles, TArray<FString>& OutInfoMessages, TArray<FString>& OutErrorMessages);
+// [END DIVERGENCE]
 
 /**
  * Helper function for various commands to update cached states.
@@ -356,16 +367,16 @@ GITSOURCECONTROL_API bool CollectNewStates( const TMap< FString, FGitSourceContr
  */
 bool CollectNewStates(const TArray<FString>& InFiles, TMap<const FString, FGitState>& OutResults, EFileState::Type FileState, ETreeState::Type TreeState = ETreeState::Unset, ELockState::Type LockState = ELockState::Unset, ERemoteState::Type RemoteState = ERemoteState::Unset);
 
-	/**
-		 * Run 'git lfs locks" to extract all lock information for all files in the repository
-		 *
-		 * @param	InRepositoryRoot	The Git repository from where to run the command - usually the Game directory
-		 * @param   GitBinaryFallBack   The Git binary fallback path
-		 * @param	OutErrorMessages    Any errors (from StdErr) as an array per-line
-		 * @param	OutLocks		    The lock results (file, username)
-		 * @returns true if the command succeeded and returned no errors
-		 */
-	bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallBack, TArray<FString>& OutErrorMessages, TMap<FString, FString>& OutLocks, bool bInvalidateCache = false);
+/**
+	* Run "git lfs locks" to update lock states
+	*
+	* @param	FilesToRefresh		The list of files to refresh the locks for (Empty to refresh all locks)
+	* @param	InRepositoryRoot	The Git repository from where to run the command - usually the Game directory
+	* @param	GitBinaryFallBack	The Git binary fallback path
+	* @param	OutErrorMessages	Any errors (from StdErr) as an array per-line
+	* @param	OutStates			Map of updated lock states
+*/
+bool RefreshLocks(const TArray<FString>& FilesToRefresh, const FString& InRepositoryRoot, const FString& GitBinaryFallBack, TArray<FString>& OutErrorMessages, TMap<const FString, FGitState>& OutStates);
 
 /**
  * Gets locks from state cache
@@ -384,10 +395,17 @@ bool CheckLFSLockable(const FString& InPathToGitBinary, const FString& InReposit
 
 GITSOURCECONTROL_API bool FetchRemote( const FString & InPathToGitBinary, const FString & InPathToRepositoryRoot, bool InUsingGitLfsLocking, TArray< FString > & OutResults, TArray< FString > & OutErrorMessages );
 
+bool GetNumRevisionsBehindOrigin(const FString& InPathToGitBinary, const FString& InRepositoryRoot, int& NumRevisionsBehind, TArray<FString>& OutErrorMessages);
+
 bool PullOrigin(const FString& InPathToGitBinary, const FString& InPathToRepositoryRoot, const TArray<FString>& InFiles, TArray<FString>& OutFiles,
 				TArray<FString>& OutResults, TArray<FString>& OutErrorMessages);
 
 
 GITSOURCECONTROL_API TSharedPtr< class ISourceControlRevision, ESPMode::ThreadSafe > GetOriginRevisionOnBranch( const FString & InPathToGitBinary, const FString & InRepositoryRoot, const FString & InRelativeFileName, TArray< FString > & OutErrorMessages, const FString & BranchName );
 
+void SyncAssetsFromBranch(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FAssetData>& SelectedAssets, const FString& BranchName);
+
+// [DIVERGENCE]
+TOptional<bool> IsAtLatestRevision(const FString& PathToGitBinary, const FString& PathToRepositoryRoot);
+// [END DIVERGENCE]
 }

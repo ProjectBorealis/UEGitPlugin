@@ -20,13 +20,20 @@
 
 #include "GitSourceControlOperations.h"
 #include "GitSourceControlUtils.h"
+// [DIVERGENCE]
+#include "GitSourceControlLog.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/Paths.h"
+// [END DIVERGENCE]
 #include "ISourceControlModule.h"
 #include "SourceControlHelpers.h"
+#include "Engine/World.h"
 #include "Framework/Commands/UIAction.h"
 #include "Framework/MultiBox/MultiBoxExtender.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Runtime/Launch/Resources/Version.h"
+#include "Misc/MessageDialog.h"
 
 #define LOCTEXT_NAMESPACE "GitSourceControl"
 
@@ -44,8 +51,26 @@ static TSharedRef<IGitSourceControlWorker, ESPMode::ThreadSafe> CreateWorker()
 	return MakeShareable( new Type() );
 }
 
+// [DIVERGENCE] Log which copy of the plugin is running, since projects override the engine's bundled plugin
+static void LogPluginLocation()
+{
+	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("GitSourceControl"));
+	if (!Plugin.IsValid())
+	{
+		UE_LOG(LogGitSourceControl, Warning, TEXT("GitSourceControl plugin location unknown"));
+		return;
+	}
+	const TCHAR* Origin = Plugin->GetLoadedFrom() == EPluginLoadedFrom::Engine ? TEXT("Engine") : TEXT("Project");
+	UE_LOG(LogGitSourceControl, Log, TEXT("GitSourceControl initializing from %s plugin: %s"), Origin, *FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir()));
+}
+// [END DIVERGENCE]
+
 void FGitSourceControlModule::StartupModule()
 {
+	// [DIVERGENCE]
+	LogPluginLocation();
+	// [END DIVERGENCE]
+
 	// Register our operations (implemented in GitSourceControlOperations.cpp by subclassing from Engine\Source\Developer\SourceControl\Public\SourceControlOperations.h)
 	GitSourceControlProvider.RegisterWorker( "Connect", FGetGitSourceControlWorker::CreateStatic( &CreateWorker<FGitConnectWorker> ) );
 	// Note: this provider uses the "CheckOut" command only with Git LFS 2 "lock" command, since Git itself has no lock command (all tracked files in the working copy are always already checked-out).
@@ -182,13 +207,28 @@ TSharedRef<FExtender> FGitSourceControlModule::OnExtendContentBrowserAssetSelect
 
 void FGitSourceControlModule::CreateGitContentBrowserAssetMenu(FMenuBuilder& MenuBuilder, const TArray<FAssetData> SelectedAssets)
 {
-	if (!FGitSourceControlModule::Get().GetProvider().GetStatusBranchNames().Num())
+	const FGitSourceControlProvider& SourceControlProvider = GetProvider();
+
+	const FString& RemoteBranchName = SourceControlProvider.GetRemoteBranchName();
+	const int StateBranchIndex = SourceControlProvider.GetStateBranchIndex(RemoteBranchName);
+
+	FString BranchName = RemoteBranchName;
+	if (SourceControlProvider.DoesStatusBranchPatternAtHierarchyIndexEndWithAWildcard(StateBranchIndex))
 	{
-		return;
+		const int StatusBranchIndex = StateBranchIndex - 1;
+		TSet<FString> Branches;
+		SourceControlProvider.GetStatusBranchesAtHierarchyIndex(StatusBranchIndex, Branches);
+		if (Branches.Num() != 1)
+		{
+			ensureMsgf(false, TEXT("CreateGitContentBrowserAssetMenu: Expected 1 status branch at index %d (remote branch %s), but found %d."),
+				StatusBranchIndex, *RemoteBranchName, Branches.Num());
+
+			return;
+		}
+
+		BranchName = *Branches.begin();
 	}
-	
-	const TArray<FString>& StatusBranchNames = FGitSourceControlModule::Get().GetProvider().GetStatusBranchNames();
-	const FString& BranchName = StatusBranchNames[0];
+
 	MenuBuilder.AddMenuEntry(
 		FText::Format(LOCTEXT("StatusBranchDiff", "Diff against status branch"), FText::FromString(BranchName)),
 		FText::Format(LOCTEXT("StatusBranchDiffDesc", "Compare this asset to the latest status branch version"), FText::FromString(BranchName)),
@@ -198,6 +238,42 @@ void FGitSourceControlModule::CreateGitContentBrowserAssetMenu(FMenuBuilder& Men
 		FSlateIcon(FEditorStyle::GetStyleSetName(), "SourceControl.Actions.Diff"),
 #endif
 		FUIAction(FExecuteAction::CreateRaw( this, &FGitSourceControlModule::DiffAssetAgainstGitOriginBranch, SelectedAssets, BranchName ))
+	);
+
+	const FString WorldAssetName = UWorld::StaticClass()->GetName();
+	const bool bSelectedAssetsContainsWorld = SelectedAssets.ContainsByPredicate([&WorldAssetName](const FAssetData& AssetData)
+	{
+		return AssetData.AssetClassPath.GetAssetName() == WorldAssetName;
+	});
+	const bool bCanRevertToStatusBranch = !bSelectedAssetsContainsWorld;
+
+	MenuBuilder.AddMenuEntry(
+		FText::Format(LOCTEXT("StatusRevert", "Revert to status branch: {0}"), FText::FromString(BranchName)),
+		FText::Format(LOCTEXT("StatusRevertDesc", "Revert this asset back to its state in status branch: {0}"), FText::FromString(BranchName)),
+		#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Revert"),
+		#else
+		FSlateIcon(FEditorStyle::GetStyleSetName(), "SourceControl.Actions.Revert"),
+		#endif
+		FUIAction(
+			FExecuteAction::CreateLambda([SelectedAssets, BranchName]
+			{
+				const FText Message = FText::Format(LOCTEXT("StatusRevertAskForConfirmation", "Are you sure you want to revert the selected files to status branch {0}"), FText::FromString(BranchName));
+				const EAppReturnType::Type ConfirmationAnswer = FMessageDialog::Open(EAppMsgCategory::Warning, EAppMsgType::YesNoCancel, Message);
+
+				if (ConfirmationAnswer == EAppReturnType::Yes)
+				{
+					const FGitSourceControlModule& GitSourceControl = FModuleManager::GetModuleChecked<FGitSourceControlModule>("GitSourceControl");
+					const FString& PathToGitBinary = GitSourceControl.AccessSettings().GetBinaryPath();
+					const FString& PathToRepositoryRoot = GitSourceControl.GetProvider().GetPathToRepositoryRoot();
+					GitSourceControlUtils::SyncAssetsFromBranch(PathToGitBinary, PathToRepositoryRoot, SelectedAssets, BranchName);
+				}
+			}),
+			FCanExecuteAction::CreateLambda([bCanRevertToStatusBranch]
+			{
+				return bCanRevertToStatusBranch;
+			})
+		)
 	);
 }
 

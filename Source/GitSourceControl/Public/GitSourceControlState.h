@@ -83,7 +83,7 @@ namespace ELockState
 	{
 		Unset,
 		Unknown,
-		Unlockable,
+		NotLockable,
 		NotLocked,
 		Locked,
 		LockedOther,
@@ -182,6 +182,8 @@ public:
 	virtual bool CanDelete() const override;
 	virtual bool IsConflicted() const override;
 	virtual bool CanRevert() const override;
+
+	virtual TOptional<FText> GetWarningText() const override;
 
 private:
 	EGitState::Type GetGitState() const;

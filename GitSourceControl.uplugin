@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 316,
-	"VersionName": "3.16",
+	"Version": 317,
+	"VersionName": "3.17",
 	"FriendlyName": "Git LFS 2",
 	"Description": "Git source control management",
 	"Category": "Source Control",
@@ -19,5 +19,15 @@
 			"Type": "UncookedOnly",
 			"LoadingPhase": "Default"
 		}
-	]
+	],
+	"PreBuildSteps":
+	{
+		"Mac": [
+			"chmod +x \"$(PluginDir)/git-lfs-mac-amd64\"",
+			"chmod +x \"$(PluginDir)/git-lfs-mac-arm64\""
+		],
+		"Linux": [
+			"chmod +x \"$(PluginDir)/git-lfs\""
+		]
+	},
 }

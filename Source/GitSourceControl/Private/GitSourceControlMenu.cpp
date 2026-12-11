@@ -251,7 +251,42 @@ void FGitSourceControlMenu::CommitClicked()
 	}
 	
 	FLevelEditorModule & LevelEditorModule = FModuleManager::Get().LoadModuleChecked<FLevelEditorModule>("LevelEditor");
-	FSourceControlWindows::ChoosePackagesToCheckIn(nullptr);
+	
+	ISourceControlProvider& SourceControlProvider = ISourceControlModule::Get().GetProvider();
+	const TOptional<bool> bAtLatestRevision =
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
+		SourceControlProvider.HasChangesToSync();
+#else
+		SourceControlProvider.IsAtLatestRevision();
+#endif
+
+	if (bAtLatestRevision.IsSet() && !bAtLatestRevision.GetValue())
+	{
+		static const FText Message = FText::FromString(TEXT("Your local repository is not at the latest revision. "
+			"You will need to close the editor and pull before you can submit your changes."
+			"\n\nOpen submission window anyway?"));
+		const EAppReturnType::Type Selection = FMessageDialog::Open(EAppMsgCategory::Warning, EAppMsgType::YesNo, Message);
+
+		switch (Selection)
+		{
+		case EAppReturnType::Yes:
+			{
+				FSourceControlWindows::ChoosePackagesToCheckIn(nullptr);
+			}
+			break;
+		case EAppReturnType::No:
+			[[fallthrough]];
+		case EAppReturnType::Cancel:
+			// Do nothing
+			break;
+		default:
+			checkf(false, TEXT("Unexpected selection from not at latest revision dialog"));
+		}
+	}
+	else
+	{
+		FSourceControlWindows::ChoosePackagesToCheckIn(nullptr);
+	}
 }
 
 void FGitSourceControlMenu::PushClicked()
@@ -538,22 +573,17 @@ void FGitSourceControlMenu::AddMenuExtension(FToolMenuSection& Builder)
 void FGitSourceControlMenu::AddMenuExtension(FMenuBuilder& Builder)
 #endif
 {
-	// UE 5.6 doesn't show the Submit Content button if changelists are enabled
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 6
-	const FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
-	if (Provider.UsesChangelists())
-	{
-		Builder.AddMenuEntry(
-			"CommitAndPush",
-			LOCTEXT("GitCommit",				"Submit Content"),
-			LOCTEXT("GitPushTooltip",		"Opens a dialog with check in options for content and levels."),
-			FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Submit"),
-			FUIAction(
-				FExecuteAction::CreateRaw(this, &FGitSourceControlMenu::CommitClicked),
-				FCanExecuteAction::CreateRaw(this, &FGitSourceControlMenu::CanCommit)
-			)
-		);
-	}
+	Builder.AddMenuEntry(
+		"CommitAndPush",
+		LOCTEXT("GitCommit",				"Submit Content"),
+		LOCTEXT("GitPushTooltip",		"Opens a dialog with check in options for content and levels."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Submit"),
+		FUIAction(
+			FExecuteAction::CreateRaw(this, &FGitSourceControlMenu::CommitClicked),
+			FCanExecuteAction::CreateRaw(this, &FGitSourceControlMenu::CanCommit)
+		)
+	);
 #endif
 	
 	Builder.AddMenuEntry(
@@ -569,23 +599,6 @@ void FGitSourceControlMenu::AddMenuExtension(FMenuBuilder& Builder)
 #endif
 		FUIAction(
 			FExecuteAction::CreateRaw(this, &FGitSourceControlMenu::PushClicked),
-			FCanExecuteAction::CreateRaw(this, &FGitSourceControlMenu::HaveRemoteUrl)
-		)
-	);
-
-	Builder.AddMenuEntry(
-#if ENGINE_MAJOR_VERSION >= 5
-		"GitSync",
-#endif
-		LOCTEXT("GitSync",				"Pull"),
-		LOCTEXT("GitSyncTooltip",		"Update all files in the local repository to the latest version of the remote server."),
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1
-		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Sync"),
-#else
-		FSlateIcon(FEditorStyle::GetStyleSetName(), "SourceControl.Actions.Sync"),
-#endif
-		FUIAction(
-			FExecuteAction::CreateRaw(this, &FGitSourceControlMenu::SyncClicked),
 			FCanExecuteAction::CreateRaw(this, &FGitSourceControlMenu::HaveRemoteUrl)
 		)
 	);

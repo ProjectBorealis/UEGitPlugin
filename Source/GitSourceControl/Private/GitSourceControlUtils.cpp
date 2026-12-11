@@ -9,6 +9,15 @@
 #include "GitSourceControlCommand.h"
 #include "GitSourceControlModule.h"
 #include "GitSourceControlProvider.h"
+// [DIVERGENCE]
+#include "GitSourceControlLog.h"
+#include "HAL/PlatformTime.h"
+#include "Algo/AnyOf.h"
+#include "GitBranchStateCacheClient.h"
+#include "GitBackgroundLock.h"
+#include "GitLfsLockBatchClient.h"
+#include "GitServiceHttp.h"
+// [END DIVERGENCE]
 #include "HAL/PlatformProcess.h"
 
 #include "HAL/PlatformFile.h"
@@ -42,6 +51,21 @@
 
 #include "Async/Async.h"
 #include "UObject/Linker.h"
+
+#include "SourceControlHelpers.h"
+#include "SourceControlOperations.h"
+#include "SourceControlWindows.h"
+
+#include "Algo/Count.h"
+
+// [DIVERGENCE]
+#if PLATFORM_MAC
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
+#include "Apple/ScopeAutoreleasePool.h"
+#endif
+#include "Mac/MacSystemIncludes.h"
+#endif
+// [END DIVERGENCE]
 
 #ifndef GIT_DEBUG_STATUS
 #define GIT_DEBUG_STATUS 0
@@ -80,54 +104,35 @@ const FString& FGitScopedTempFile::GetFilename() const
 	return Filename;
 }
 
-FDateTime FGitLockedFilesCache::LastUpdated = FDateTime::MinValue();
-TMap<FString, FString> FGitLockedFilesCache::LockedFiles = TMap<FString, FString>();
-
-void FGitLockedFilesCache::SetLockedFiles(const TMap<FString, FString>& newLocks)
-{	
-	for (auto lock : LockedFiles)
-	{
-		if (!newLocks.Contains(lock.Key))
-		{
-			OnFileLockChanged(lock.Key, lock.Value, false);
-		}
-	}
-	
-	for (auto lock : newLocks)
-	{		
-		if (!LockedFiles.Contains(lock.Key))
-		{
-			OnFileLockChanged(lock.Key, lock.Value, true);
-		}		
-	}
-
-	LockedFiles = newLocks;
-}
-
-void FGitLockedFilesCache::AddLockedFile(const FString& filePath, const FString& lockUser)
-{
-	LockedFiles.Add(filePath, lockUser);
-	OnFileLockChanged(filePath, lockUser, true);
-}
-
-void FGitLockedFilesCache::RemoveLockedFile(const FString& filePath)
-{
-	FString user;
-	LockedFiles.RemoveAndCopyValue(filePath, user);
-	OnFileLockChanged(filePath, user, false);
-}
-
-void FGitLockedFilesCache::OnFileLockChanged(const FString& filePath, const FString& lockUser, bool locked)
-{
-	const FString& LfsUserName = FGitSourceControlModule::Get().GetProvider().GetLockUser();
-	if (LfsUserName == lockUser)
-	{
-		FPlatformFileManager::Get().GetPlatformFile().SetReadOnly(*filePath, !locked);		
-	}
-}
-
 namespace GitSourceControlUtils
 {
+	FGitLfsLocksParser::FGitLfsLocksParser(const FString& InRepositoryRoot, const FString& InStatus, const bool bAbsolutePaths)
+	{
+		TArray<FString> Informations;
+		InStatus.ParseIntoArray(Informations, TEXT("\t"), true);
+
+		if (Informations.Num() >= 2)
+		{
+			Informations[0].TrimEndInline(); // Trim whitespace from the end of the filename
+			Informations[1].TrimEndInline(); // Trim whitespace from the end of the username
+			if (bAbsolutePaths)
+				LocalFilename = FPaths::ConvertRelativePathToFull(InRepositoryRoot, Informations[0]);
+			else
+				LocalFilename = Informations[0];
+			// Filename ID (or we expect it to be the username, but it's empty, or is the ID, we have to assume it's the current user)
+			if (Informations.Num() == 2 || Informations[1].IsEmpty() || Informations[1].StartsWith(TEXT("ID:")))
+			{
+				// TODO: thread safety
+				LockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
+			}
+			// Filename Username ID
+			else
+			{
+				LockUser = MoveTemp(Informations[1]);
+			}
+		}
+	}
+
 	FString ChangeRepositoryRootIfSubmodule(TArray<FString>& AbsoluteFilePaths, const FString& PathToRepositoryRoot)
 	{
 		FString Ret = PathToRepositoryRoot;
@@ -266,7 +271,12 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 	}
 #endif
 
+	// [DIVERGENCE] Log how long every git process takes, so slow status checks can be diagnosed from the output log
+	const double GitStartTimeSeconds = FPlatformTime::Seconds();
 	FPlatformProcess::ExecProcess(*PathToGitOrEnvBinary, *FullCommand, &ReturnCode, &OutResults, &OutErrors);
+	UE_LOG(LogGitSourceControl, Log, TEXT("[%s] git %s took %.1f ms (return code %d)"), GitSourceControlLog::GetThreadLabel(),
+		*GitSourceControlLog::Truncate(GitSourceControlLog::RedactUserInfo(LogableCommand)), (FPlatformTime::Seconds() - GitStartTimeSeconds) * 1000.0, ReturnCode);
+	// [END DIVERGENCE]
 
 #if UE_BUILD_DEBUG
 	// TODO: add a setting to easily enable Verbose logging
@@ -797,12 +807,15 @@ bool GetRemoteUrl(const FString& InPathToGitBinary, const FString& InRepositoryR
 
 TArray<FString> GetSourceControlledAssetPaths()
 {
+	const FString AbsoluteProjectDirPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
 	return
 	{
 		FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir()),
 		FPaths::ConvertRelativePathToFull(FPaths::ProjectConfigDir()),
 		FPaths::ConvertRelativePathToFull(FPaths::ProjectPluginsDir()),
-		FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath())
+		FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()),
+		FPaths::Combine(AbsoluteProjectDirPath, TEXT("Binaries/")),
+		FPaths::Combine(AbsoluteProjectDirPath, TEXT(".checksum"))
 	};
 }
 
@@ -875,6 +888,104 @@ bool RunLFSCommand(const FString& InCommand, const FString& InRepositoryRoot, co
 	return GitSourceControlUtils::RunCommand(Command, LFSLockBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages);
 }
 
+// [DIVERGENCE]
+bool RunLfsLockOperation(const bool bInLock, const FString& InRepositoryRoot, const FString& InPathToGitBinary, const TArray<FString>& InRelativeFiles, TArray<FString>& OutInfoMessages, TArray<FString>& OutErrorMessages)
+{
+	if (!bInLock)
+	{
+		// A check out reports success before its background lock finishes. Unlocking first would find no lock, and the lock would land after.
+		GitBackgroundLock::WaitForBackgroundLocks(InRelativeFiles);
+	}
+
+	const GitLfsLockBatch::EOperation Operation = bInLock ? GitLfsLockBatch::EOperation::Lock : GitLfsLockBatch::EOperation::Unlock;
+	GitLfsLockBatchClient::FOutcome Outcome;
+	GitLfsLockBatchClient::Run(Operation, InPathToGitBinary, InRepositoryRoot, InRelativeFiles, Outcome);
+
+	// git lfs lock makes a lockable file writable and git lfs unlock makes it read only again, so do what it would have done
+	const bool bMakeReadOnlyOnUnlock = GitLfsLockBatchClient::SetsLockableReadOnly();
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	auto ApplySucceeded = [&](const FString& RelativeFile)
+	{
+		const FString AbsoluteFile = FPaths::Combine(InRepositoryRoot, RelativeFile);
+		if (PlatformFile.FileExists(*AbsoluteFile) && (bInLock || (bMakeReadOnlyOnUnlock && IsFileLFSLockable(RelativeFile))))
+		{
+			PlatformFile.SetReadOnly(*AbsoluteFile, !bInLock);
+		}
+		OutInfoMessages.Add(FString::Printf(TEXT("%s %s"), bInLock ? TEXT("Locked") : TEXT("Unlocked"), *RelativeFile));
+	};
+
+	bool bAllSucceeded = true;
+	for (const GitLfsLockBatch::FItemResult& Result : Outcome.Answered)
+	{
+		if (Result.bOk)
+		{
+			ApplySucceeded(Result.Path);
+		}
+		else
+		{
+			bAllSucceeded = false;
+			OutErrorMessages.Add(FString::Printf(TEXT("%s: %s"), *Result.Path, *Result.Message));
+		}
+	}
+
+	if (GitServiceHttp::AreRequestsCancelled())
+	{
+		// The provider is closing and waits for this, so start no git lfs process for what the batch did not settle
+		for (const FString& RelativeFile : Outcome.NotAsked)
+		{
+			OutErrorMessages.Add(FString::Printf(TEXT("%s: cancelled because the editor is closing"), *RelativeFile));
+		}
+		for (const FString& RelativeFile : Outcome.Unknown)
+		{
+			OutErrorMessages.Add(FString::Printf(TEXT("%s: cancelled because the editor is closing"), *RelativeFile));
+		}
+		return bAllSucceeded && Outcome.NotAsked.Num() == 0 && Outcome.Unknown.Num() == 0;
+	}
+
+	TArray<FString> StockFiles = MoveTemp(Outcome.NotAsked);
+	if (Outcome.Unknown.Num() > 0)
+	{
+		// A batch that timed out may have been carried out in part, and git lfs fails on locks it finds already taken or
+		// already released, so ask who holds what and leave the stock command only what is still to do
+		TArray<FString> Locks;
+		TArray<FString> ListErrors;
+		const FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+		if (GitSourceControl && RunLFSCommand(TEXT("locks"), InRepositoryRoot, InPathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(), Locks, ListErrors))
+		{
+			const FString LockUser = GitSourceControl->GetProvider().GetLockUser();
+			TSet<FString> HeldByUser;
+			for (const FString& Lock : Locks)
+			{
+				const FGitLfsLocksParser LockInfo(InRepositoryRoot, Lock, false);
+				if (LockInfo.LockUser == LockUser)
+				{
+					HeldByUser.Add(LockInfo.LocalFilename);
+				}
+			}
+			const TArray<FString> Remaining = GitLfsLockBatch::RemainingAfterUnknownOutcome(Operation, Outcome.Unknown, HeldByUser);
+			for (const FString& RelativeFile : Outcome.Unknown)
+			{
+				if (!Remaining.Contains(RelativeFile))
+				{
+					ApplySucceeded(RelativeFile);
+				}
+			}
+			StockFiles.Append(Remaining);
+		}
+		else
+		{
+			StockFiles.Append(Outcome.Unknown);
+		}
+	}
+
+	if (StockFiles.Num() > 0)
+	{
+		bAllSucceeded &= RunLFSCommand(bInLock ? TEXT("lock") : TEXT("unlock"), InRepositoryRoot, InPathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), StockFiles, OutInfoMessages, OutErrorMessages);
+	}
+	return bAllSucceeded;
+}
+// [END DIVERGENCE]
+
 // Run a Git "commit" command by batches
 bool RunCommit(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles,
 			   TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
@@ -929,50 +1040,6 @@ bool RunCommit(const FString& InPathToGitBinary, const FString& InRepositoryRoot
 
 	return bResult;
 }
-
-/**
- * Parse informations on a file locked with Git LFS
- *
- * Examples output of "git lfs locks":
-Content\ThirdPersonBP\Blueprints\ThirdPersonCharacter.uasset    SRombauts       ID:891
-Content\ThirdPersonBP\Blueprints\ThirdPersonCharacter.uasset                    ID:891
-Content\ThirdPersonBP\Blueprints\ThirdPersonCharacter.uasset    ID:891
- */
-class FGitLfsLocksParser
-{
-public:
-	FGitLfsLocksParser(const FString& InRepositoryRoot, const FString& InStatus, const bool bAbsolutePaths = true)
-	{
-		TArray<FString> Informations;
-		InStatus.ParseIntoArray(Informations, TEXT("\t"), true);
-		
-		if (Informations.Num() >= 2)
-		{
-			Informations[0].TrimEndInline(); // Trim whitespace from the end of the filename
-			Informations[1].TrimEndInline(); // Trim whitespace from the end of the username
-			if (bAbsolutePaths)
-				LocalFilename = FPaths::ConvertRelativePathToFull(InRepositoryRoot, Informations[0]);
-			else
-				LocalFilename = Informations[0];
-			// Filename ID (or we expect it to be the username, but it's empty, or is the ID, we have to assume it's the current user)
-			if (Informations.Num() == 2 || Informations[1].IsEmpty() || Informations[1].StartsWith(TEXT("ID:")))
-			{
-				// TODO: thread safety
-				LockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
-			}
-			// Filename Username ID
-			else
-			{
-				LockUser = MoveTemp(Informations[1]);
-			}
-		}
-	}
-
-	// Filename on disk
-	FString LocalFilename;
-	// Name of user who has file locked
-	FString LockUser;
-};
 
 /**
  * @brief Extract the relative filename from a Git status result.
@@ -1269,7 +1336,7 @@ static void ParseDirectoryStatusResult(const bool InUsingLfsLocking, const TMap<
 		FGitSourceControlState FileState(Result.Key);
 		if (!InUsingLfsLocking)
 		{
-			FileState.State.LockState = ELockState::Unlockable;
+			FileState.State.LockState = ELockState::NotLockable;
 		}
 		FGitStatusParser StatusParser(Result.Value);
 		if ((EFileState::Deleted == StatusParser.FileState) || (EFileState::Missing == StatusParser.FileState) || (ETreeState::Untracked == StatusParser.TreeState))
@@ -1302,7 +1369,6 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
 	const FString& LfsUserName = Provider.GetLockUser();
 
-	TMap<FString, FString> LockedFiles;
 	TMap<FString, FString> Results = InResults;
 	bool bCheckedLockedFiles = false;
 
@@ -1356,52 +1422,18 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 		}
 		if (!InUsingLfsLocking)
 		{
-			FileState.State.LockState = ELockState::Unlockable;
+			FileState.State.LockState = ELockState::NotLockable;
 		}
 		else
 		{
 			if (IsFileLFSLockable(File))
 			{
-				if (!bCheckedLockedFiles)
-				{
-					bCheckedLockedFiles = true;
-					TArray<FString> ErrorMessages;
-					GetAllLocks(InRepositoryRoot, InPathToGitBinary, ErrorMessages, LockedFiles);
-					FTSMessageLog SourceControlLog("SourceControl");
-					for (int32 ErrorIndex = 0; ErrorIndex < ErrorMessages.Num(); ++ErrorIndex)
-					{
-						SourceControlLog.Error(FText::FromString(ErrorMessages[ErrorIndex]));
-					}
-				}
-				if (LockedFiles.Contains(File))
-				{
-					FileState.State.LockUser = LockedFiles[File];
-					if (LfsUserName == FileState.State.LockUser)
-					{
-						FileState.State.LockState = ELockState::Locked;
-					}
-					else
-					{
-						FileState.State.LockState = ELockState::LockedOther;
-					}
-				}
-				else
-				{
-					FileState.State.LockState = ELockState::NotLocked;
-#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
-					UE_LOG(LogSourceControl, Log, TEXT("Status(%s) Not Locked"), *File);
-#endif
-				}
+				FileState.State.LockState = ELockState::Unset;
 			}
 			else
 			{
-				FileState.State.LockState = ELockState::Unlockable;
+				FileState.State.LockState = ELockState::NotLockable;
 			}
-			
-			
-#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
-			UE_LOG(LogSourceControl, Log, TEXT("Status(%s) Locked by '%s'"), *File, *FileState.State.LockUser);
-#endif
 		}
 		OutStates.Add(File, MoveTemp(FileState));
 	}
@@ -1437,9 +1469,20 @@ void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepos
 	ParseFileStatusResult(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, Files, InResults, OutStates);
 }
 
+// [DIVERGENCE] True when any path is an existing directory, i.e. a wholesale refresh rather than a file-level update
+static bool ContainsDirectory(const TArray<FString>& InPaths)
+{
+	return Algo::AnyOf(InPaths, [](const FString& Path)
+	{
+		return FPaths::DirectoryExists(Path);
+	});
+}
+// [END DIVERGENCE]
+
 void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& Files,
 				 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(GitSourceControlUtils::CheckRemote);
 	// We can obtain a list of files that were modified between our remote branches and HEAD. Assumes that fetch has been run to get accurate info.
 
 	// Gather valid remote branches
@@ -1449,11 +1492,15 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		return;
 	}
 	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-	const TArray<FString> StatusBranches = Provider.GetStatusBranchNames();
-
-	TSet<FString> BranchesToDiff{ StatusBranches };
 
 	bool bDiffAgainstRemoteCurrent = false;
+	
+	// Determine the current branch's position in the status branch hierarchy.
+	// Index 0 = most stable (e.g. release branches). Higher indices = less stable (e.g. feature branches).
+	// Multiple concrete branches can share a hierarchy level via wildcard patterns.
+	// If the current branch does not match any pattern it is a non-status branch and we
+	// include all status branches in the diff (we cannot determine what is "1 above" it).
+	int32 CurrentBranchHierarchyIndex = -1;
 
 	// Get the current branch's remote.
 	FString CurrentBranchName;
@@ -1461,9 +1508,35 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 	{
 		// We have a valid remote, so diff against it.
 		bDiffAgainstRemoteCurrent = true;
-		// Ensure that the remote branch is in there.
+		
+		CurrentBranchHierarchyIndex = Provider.GetStatusBranchHierarchyIndex(CurrentBranchName);
+	}
+	else if (GetBranchName(InPathToGitBinary, InRepositoryRoot, CurrentBranchName))
+	{
+		// All status branch patterns begin with "origin/" so we need to temporarily
+		// prepend that so we can get the correct index.
+		CurrentBranchHierarchyIndex = Provider.GetStatusBranchHierarchyIndex(FString::Format(TEXT("origin/%s"), { *CurrentBranchName }));
+	}
+
+	// Build the diff set: always include the current branch's remote (for NotAtHead detection).
+	// For status branches, only include those at the same hierarchy level or 1 level more stable (index - 1).
+	// Branches further away are too removed to surface as a relevant blocking state.
+	TSet<FString> BranchesToDiff;
+	if (bDiffAgainstRemoteCurrent)
+	{
 		BranchesToDiff.Add(CurrentBranchName);
 	}
+	
+	// We only care about changes to branches at the same level as us, or one level up
+	// Our branches always merge up 1 index, and then automerge down.
+	Provider.GetStatusBranchesAtHierarchyIndex(CurrentBranchHierarchyIndex, BranchesToDiff);
+	
+	// If the current branch pattern doesn't end in a wildcard (eg. origin/main) then we want 
+	// to search in the opposite direction so the child branches are checked instead of unrelated
+	// branches on a different hierarchy. (eg origin/main check origin/* instead of release/*).
+	// This supports working on a stable status branch.
+	const int Offset = Provider.DoesStatusBranchPatternAtHierarchyIndexEndWithAWildcard(CurrentBranchHierarchyIndex) ? -1 : 1;
+	Provider.GetStatusBranchesAtHierarchyIndex(CurrentBranchHierarchyIndex + Offset, BranchesToDiff);
 
 	if (!BranchesToDiff.Num())
 	{
@@ -1483,81 +1556,106 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 	const FString AbsoluteBinariesDirPath = FPaths::Combine(AbsoluteProjectDirPath, "Binaries/");
 	const FString AbsoluteChecksumFilePath = FPaths::Combine(AbsoluteProjectDirPath, ".checksum");
 
-	//const TArray<FString>& RelativeFiles = RelativeFilenames(Files, InRepositoryRoot);
-	// Get the full remote status of the Content and Plugins folder, since it's the only lockable folder we track in editor. 
-	// This shows any new files as well.
-	// Also update the status of `.checksum`.
-	const TArray<FString> FilesToDiff
+	// [DIVERGENCE] Shared by the local git path below and the GitBranchStateCache path, so both apply the same filtering
+	auto ApplyChangedFiles = [&](const FString& Branch, const TArray<FString>& ChangedRelativeFiles)
 	{
-		FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir()),
-		AbsoluteChecksumFilePath,
-		AbsoluteBinariesDirPath,
-		AbsolutePluginsDirPath,
+		const bool bCurrentBranch = bDiffAgainstRemoteCurrent && Branch.Equals(CurrentBranchName);
+		for (const FString& NewerFileName : ChangedRelativeFiles)
+		{
+			const FString& NewerFilePath = FPaths::ConvertRelativePathToFull(InRepositoryRoot, NewerFileName);
+
+			// Don't care about mergeable files (.collection, .ini, .uproject, etc)
+			if (!IsFileLFSLockable(NewerFileName))
+			{
+				// Check if there's newer binaries pending on this branch
+				if (bCurrentBranch && (NewerFilePath == AbsoluteChecksumFilePath || NewerFilePath.StartsWith(AbsoluteBinariesDirPath, ESearchCase::IgnoreCase) ||
+					NewerFilePath.StartsWith(AbsolutePluginsDirPath, ESearchCase::IgnoreCase)))
+				{
+					Provider.bPendingRestart = true;
+				}
+				continue;
+			}
+
+			if (bCurrentBranch || !NewerFiles.Contains(NewerFilePath))
+			{
+				NewerFiles.Add(NewerFilePath, Branch);
+			}
+		}
 	};
-	
+
+	// Ask the service, it answers from server side mirrors instead of one git diff per branch here. Directories (wholesale
+	// refreshes) ask for the whole tree. Any failure takes the local path below.
+	bool bAnsweredByBranchStateCache = false;
+	{
+		TMap<FString, TArray<FString>> ChangedFilesByBranch;
+		if (GitBranchStateCacheClient::TryGetChangedFilesByBranch(InPathToGitBinary, InRepositoryRoot, Files, BranchesToDiff.Array(),
+																  bDiffAgainstRemoteCurrent ? CurrentBranchName : FString(), ChangedFilesByBranch))
+		{
+			for (const TPair<FString, TArray<FString>>& BranchFiles : ChangedFilesByBranch)
+			{
+				ApplyChangedFiles(BranchFiles.Key, BranchFiles.Value);
+			}
+			bAnsweredByBranchStateCache = true;
+		}
+	}
+	// [END DIVERGENCE]
+
 	TArray<FString> ParametersLog{TEXT("--pretty="), TEXT("--name-only"), TEXT(""), TEXT("--")};
 	for (auto& Branch : BranchesToDiff)
 	{
-		bool bCurrentBranch;
-		if (bDiffAgainstRemoteCurrent && Branch.Equals(CurrentBranchName))
-		{
-			bCurrentBranch = true;
-		}
-		else
-		{
-			bCurrentBranch = false;
-		}
-		// empty defaults to HEAD
-		// .. means commits in the right that are not in the left
-		ParametersLog[2] = FString::Printf(TEXT("..%s"), *Branch);
+		ParametersLog.Add(FString::Printf(TEXT("%s"), *Branch));
+	}
+	ParametersLog.Add(TEXT("HEAD.."));
+	ParametersLog.Add(TEXT("--"));
 
-		const bool bResultLog = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, ErrorMessages);
+	bool bResultLog = false;
+	// [DIVERGENCE] No local log or diff when GitBranchStateCache already answered
+	// {
+	if (!bAnsweredByBranchStateCache)
+	{
+	// [END DIVERGENCE]
+		TRACE_CPUPROFILER_EVENT_SCOPE_TEXT("GitSourceControlUtils::CheckRemote Log %s");
+		bResultLog = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, ParametersLog, Files, LogResults, ErrorMessages);
+	}
+
+	for (auto& Branch : BranchesToDiff)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString::Printf(TEXT("GitSourceControlUtils::CheckRemote %s"), *Branch));
+
 		if (bResultLog)
 		{
 			// Status Branches may not be initialized because they're not in use by the project. They can also be not initilaized in some other quirky circumstances
 			// eg. When running multi client / dedicated server in editor without running them under the same process, those game instances will run as an editor instance
 			// which means editor plugins are enabled and running, but they don't run UnrealEdEngine, so the status branches are not initialized.
-			if (StatusBranches.Num() > 0)
+			if (BranchesToDiff.Num() > 1)
 			{
 				// Check if the files state in the branch in which is changed is actually different from compared branch
 				// This opens files for edit if they were modified in another branch but have since been reverted back to state in status.
-				TArray<FString> DiffParametersLog{ TEXT("--pretty="), TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT(""), TEXT("--") };
-				const bool bResultDiff = RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DiffParametersLog, FilesToDiff, DiffResults, ErrorMessages);
-				// Get the intersection of the 2 containers
-				Intersection = DiffResults.FilterByPredicate([&LogResults](const FString& ChangedFile) { return LogResults.Contains(ChangedFile); });
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString::Printf(TEXT("GitSourceControlUtils::CheckRemote diff %s"), *Branch));
+					TArray<FString> DiffParametersLog{ TEXT("--pretty="), TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT(""), TEXT("--") };
+					RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DiffParametersLog, Files, DiffResults, ErrorMessages);
+				}
+				
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString::Printf(TEXT("GitSourceControlUtils::CheckRemote Find Intersection %s"), *Branch));
+					// Get the intersection of the 2 containers
+					Intersection = DiffResults.FilterByPredicate([&LogResults](const FString& ChangedFile) { return LogResults.Contains(ChangedFile); });
+				}
 			}
 			else
 			{
 				Intersection = LogResults;
 			}
 
-			for (const FString& NewerFileName : Intersection)
-			{
-				const FString& NewerFilePath = FPaths::ConvertRelativePathToFull(InRepositoryRoot, NewerFileName);
-
-				// Don't care about mergeable files (.collection, .ini, .uproject, etc)
-				if (!IsFileLFSLockable(NewerFileName))
-				{
-					// Check if there's newer binaries pending on this branch
-					if (bCurrentBranch && (NewerFilePath == AbsoluteChecksumFilePath || NewerFilePath.StartsWith(AbsoluteBinariesDirPath, ESearchCase::IgnoreCase) ||
-						NewerFilePath.StartsWith(AbsolutePluginsDirPath, ESearchCase::IgnoreCase)))
-					{
-						Provider.bPendingRestart = true;
-					}
-					continue;
-				}
-
-				if (bCurrentBranch || !NewerFiles.Contains(NewerFilePath))
-				{
-					NewerFiles.Add(NewerFilePath, Branch);
-				}
-			}
+			// [DIVERGENCE] The per file filtering moved into ApplyChangedFiles above
+			ApplyChangedFiles(Branch, Intersection);
+			// [END DIVERGENCE]
 		}
-		LogResults.Reset();
 		DiffResults.Reset();
 		Intersection.Reset();
 	}
-
+	
 	for (const auto& NewFile : NewerFiles)
 	{
 		if (FGitSourceControlState* FileState = OutStates.Find(NewFile.Key))
@@ -1570,102 +1668,104 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 	OutErrorMessages.Append(ErrorMessages);
 }
 
-const FTimespan CacheLimit = FTimespan::FromSeconds(30);
-
-bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallback, TArray<FString>& OutErrorMessages, TMap<FString, FString>& OutLocks, bool bInvalidateCache)
+bool RefreshLocks(const TArray<FString>& FilesToRefresh, const FString& InRepositoryRoot, const FString& GitBinaryFallback, TArray<FString>& OutErrorMessages, TMap<const FString, FGitState>& OutStates)
 {
-	// You may ask, why are we ignoring state cache, and instead maintaining our own lock cache?
-	// The answer is that state cache updating is another operation, and those that update status
-	// (and thus the state cache) are using GetAllLocks. However, querying remote locks are almost always
-	// irrelevant in most of those update status cases. So, we need to provide a fast way to provide
-	// an updated local lock state. We could do this through the relevant lfs lock command arguments, which
-	// as you will see below, we use only for offline cases, but the exec cost of doing this isn't worth it
-	// when we can easily maintain this cache here. So, we are really emulating an internal Git LFS locks cache
-	// call, which gets fed into the state cache, rather than reimplementing the state cache :)
-	const FDateTime CurrentTime = FDateTime::Now();
-	bool bCacheExpired = bInvalidateCache;
-	if (!bInvalidateCache)
+	TRACE_CPUPROFILER_EVENT_SCOPE(GitSourceControlUtils::RefreshLocks);
+
+	const FGitSourceControlModule* GitSourceControlModule = FGitSourceControlModule::GetThreadSafe();
+	if (GitSourceControlModule == nullptr)
 	{
-		const FTimespan CacheTimeElapsed = CurrentTime - FGitLockedFilesCache::LastUpdated;
-		bCacheExpired = CacheTimeElapsed > CacheLimit;
+		return false;
 	}
-	bool bResult = false;
-	if (bCacheExpired)
+	
+	const FString& LfsUserName = GitSourceControlModule->GetProvider().GetLockUser();
+
+	// Refresh could be called from multiple threads concurrently
+	// The NewLocks static here gets swapped with our locks cache, this is a static and not a member to avoid unnecessary allocations
+	// in large projects utilizing OFPA, the locks list could be potentially thousands of pairs of strings that get allocated and de-allocated every time we call this function
+	static TMap<FString, FString> NewLocks;
+	static FCriticalSection ConcurrencyProtection;
+	FScopeLock Lock(&ConcurrencyProtection);
+	
+	// Git LFS locks is a slow command - regardless of how many files are passed in
+	// it does get slower as you introduce more locks, but definitely not linearly, in local testing a repo with 7,500 files locked
+	// takes about twice as long as a repo with 1 lock, so there's additional overhead with status updates, but you very quickly pay more for
+	// refreshing specific files than you do for refreshing all files, so beyond 2 files we will just refresh the whole project state.
+	// We can re-assess this if it becomes problematic anyway.
+	const int LocksThresholdForFullRefresh = 2;
+	const FString& LockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
+
+	bool bResult = true;
+
+	if (!FilesToRefresh.IsEmpty() && FilesToRefresh.Num() < LocksThresholdForFullRefresh)
 	{
-		// Our cache expired, or they asked us to expire cache. Query locks directly from the remote server.
-		TArray<FString> ErrorMessages;
+		TArray<FString> RelativeFiles = GitSourceControlUtils::RelativeFilenames(FilesToRefresh, InRepositoryRoot);
+
+		TArray<FString> Parameters{ "-p" };
+		for (const FString& FilePath : RelativeFiles)
+		{
+			TArray<FString> Responses;
+			const bool bLockCheckSucceeded = GitSourceControlUtils::RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Parameters, { FilePath }, Responses, OutErrorMessages);
+			bResult &= bLockCheckSucceeded;
+			if (bLockCheckSucceeded)
+			{
+				FGitState& State = OutStates.FindOrAdd(FilePath);
+				State.TreeState = ETreeState::Unset;
+				State.RemoteState = ERemoteState::Unset;
+				State.LockState = ELockState::NotLocked;
+				State.LockUser = "";
+
+				if (!Responses.IsEmpty())
+				{
+					// The result of this call should contain only 1 entry, telling us who holds the lock, since we only asked for the lock owner of 1 file.
+					// project/path/to/file/filename    Jane Doe    id:####
+					check(Responses.Num() == 1);
+					GitSourceControlUtils::FGitLfsLocksParser LockInfo(InRepositoryRoot, Responses.Last());
+					State.LockState = LockInfo.LockUser == LockUser ? ELockState::Locked : ELockState::LockedOther;
+					State.LockUser = LockInfo.LockUser;
+				}
+			}
+		}
+	}
+	else
+	{
 		TArray<FString> Results;
 		bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(),
-								Results, OutErrorMessages);
+			Results, OutErrorMessages);
+
+		// If we can't connect to server, fall back to our cached lock state - there's no guarantee that the state hasn't changed on the server, but it's better than not showing locks at all.
+		if (!bResult)
+		{
+			bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, { TEXT("--cached") }, FGitSourceControlModule::GetEmptyStringArray(),
+				Results, OutErrorMessages);
+		}
+
 		if (bResult)
 		{
+			// Reset all lock states to be not locked, then override any which are locked to reflect that
+			for (auto& State : OutStates)
+			{
+				if (State.Value.LockState != ELockState::NotLockable)
+				{
+					State.Value.LockState = ELockState::NotLocked;
+				}
+			}
+
 			for (const FString& Result : Results)
 			{
 				FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
 #if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
 				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
-#endif
-				OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
-			}
-			FGitLockedFilesCache::LastUpdated = CurrentTime;
-			FGitLockedFilesCache::SetLockedFiles(OutLocks);
-			return bResult;
-		}
-		// We tried to invalidate the UE cache, but we failed for some reason. Try updating lock state from LFS cache.
-		// Get the last known state of remote locks
-		TArray<FString> Params;
-		Params.Add(TEXT("--cached"));
+#endif	
+				FGitState& State = OutStates.FindOrAdd(LockFile.LocalFilename);
 
-		FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-		if (!GitSourceControl)
-		{
-			bResult = false;
-		}
-		else
-		{
-			FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-			const FString& LockUser = Provider.GetLockUser();
-
-			Results.Reset();
-			bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);
-			for (const FString& Result : Results)
-			{
-				FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
-	#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
-				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
-	#endif
-				// Only update remote locks
-				if (LockFile.LockUser != LockUser)
-				{
-					OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
-				}
-			}
-			// Get the latest local state of our own locks
-			Params.Reset(1);
-			Params.Add(TEXT("--local"));
-
-			Results.Reset();
-			bResult &= RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);
-			for (const FString& Result : Results)
-			{
-				FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
-	#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
-				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
-	#endif
-				// Only update local locks
-				if (LockFile.LockUser == LockUser)
-				{
-					OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
-				}
+				State.LockState = LockFile.LockUser == LfsUserName ? ELockState::Locked : ELockState::LockedOther;
+				State.LockUser = LockFile.LockUser;
 			}
 		}
 	}
-	if (!bResult)
-	{
-		// We can use our internally tracked local lock cache (an effective combination of --cached and --local)
-		OutLocks = FGitLockedFilesCache::GetLockedFiles();
-		bResult = true;
-	}
+
+
 	return bResult;
 }
 
@@ -1748,11 +1848,21 @@ bool UpdateChangelistStateByCommand()
 	return true;
 }
 #endif
-	
+
 // Run a batch of Git "status" command to update status of given files and/or directories.
 bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
 					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(GitSourceControlUtils::RunUpdateStatus);
+
+	FGitSourceControlModule* GitSourceControlModule = FGitSourceControlModule::GetThreadSafe();
+	if (GitSourceControlModule == nullptr)
+	{
+		return false;
+	};
+	
+	FGitSourceControlProvider& provider = GitSourceControlModule->GetProvider();
+
 	// Remove files that aren't in the repository
 	const TArray<FString>& RepoFiles = InFiles.FilterByPredicate([InRepositoryRoot](const FString& File) { return File.StartsWith(InRepositoryRoot); });
 
@@ -1764,7 +1874,7 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	TArray<FString> Parameters;
 	Parameters.Add(TEXT("--porcelain"));
 	Parameters.Add(TEXT("-uall")); // make sure we use -uall to list all files instead of directories
-	// We skip checking ignored since no one ignores files that Unreal would read in as revision controlled (Content/{*.uasset,*.umap},Config/*.ini).
+	Parameters.Add(TEXT("--ignored"));
 	TArray<FString> Results;
 	// avoid locking the index when not needed (useful for status updates)
 	const bool bResult = RunCommand(TEXT("--no-optional-locks status"), InPathToGitBinary, InRepositoryRoot, Parameters, RepoFiles, Results, OutErrorMessages);
@@ -1781,10 +1891,29 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	}
 
 #if ENGINE_MAJOR_VERSION == 5
-	UpdateChangelistStateByCommand();
+	// [DIVERGENCE] Rebuilding the changelists scans all of Content/, which is too slow to do for every single file update.
+	// Changelists are disabled in this fork (TECH-296), and directory (full) refreshes still rebuild them.
+	// UpdateChangelistStateByCommand();
+	if (ContainsDirectory(RepoFiles))
+	{
+		FGitScopedLogTimer ChangelistTimer(TEXT("UpdateChangelistStateByCommand"));
+		UpdateChangelistStateByCommand();
+	}
+	// [END DIVERGENCE]
 #endif
 
-	CheckRemote(InPathToGitBinary, InRepositoryRoot, RepoFiles, OutErrorMessages, OutStates);
+	// If the only files being touched are ones which we have checked out already, don't bother updating the remote status, we don't care, because the status can't have changed underneath us
+	// Unless somebody used a force push, but that edge case isn't worth the increased cost of running these status updates.
+	// NB:	It is important to still update the local status, as saving files doesn't mark them as modified in source control
+	//		The engine relies on this status update to update the file to reflect that it is modified
+	TArray<TSharedRef<ISourceControlState, ESPMode::ThreadSafe>> States;
+	provider.GetState(InFiles, States, EStateCacheUsage::Use);
+
+	int numCheckedOutFiles = Algo::CountIf(States, [&provider](const TSharedRef<ISourceControlState>& SourceControlState) { return SourceControlState->IsCheckedOut() || SourceControlState->IsAdded(); });
+	if (numCheckedOutFiles != RepoFiles.Num())
+	{
+		CheckRemote(InPathToGitBinary, InRepositoryRoot, RepoFiles, OutErrorMessages, OutStates);
+	}
 
 	return bResult;
 }
@@ -2237,11 +2366,19 @@ bool UpdateCachedStates(const TMap<const FString, FGitState>& InResults)
 		const FGitState& NewState = Pair.Value;
 		if (NewState.FileState != EFileState::Unset)
 		{
+			// Git LFS default behavior is to mark all lockable files which aren't locked by the current user as read-only
+			// This happens in the LFS post-checkout hook script, which makes our 'mark writable' and 'added' files revert to readonly
+			if (NewState.FileState == EFileState::Added || NewState.FileState == EFileState::Modified)
+			{
+				FPlatformFileManager::Get().GetPlatformFile().SetReadOnly(*State->GetFilename(), false);
+			}
+			
 			// Invalid transition
 			if (NewState.FileState == EFileState::Added && !State->IsUnknown() && !State->CanAdd())
 			{
 				continue;
 			}
+
 			State->State.FileState = NewState.FileState;
 		}
 		if (NewState.TreeState != ETreeState::Unset)
@@ -2254,6 +2391,18 @@ bool UpdateCachedStates(const TMap<const FString, FGitState>& InResults)
 			State->State.LockState = NewState.LockState;
 			State->State.LockUser = NewState.LockUser;
 		}
+		// [DIVERGENCE] git-lfs's hooks only know locks taken through git lfs lock, so after a sync they can make a file
+		// locked through GitLfsCache's locks/batch read only again. Our lock means it is ours to edit. Checked on the cached
+		// state, since a status update without lock information leaves the lock it already knows in place.
+		if (State->State.LockState == ELockState::Locked)
+		{
+			IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+			if (PlatformFile.IsReadOnly(*State->GetFilename()))
+			{
+				PlatformFile.SetReadOnly(*State->GetFilename(), false);
+			}
+		}
+		// [END DIVERGENCE]
 		if (NewState.RemoteState != ERemoteState::Unset)
 		{
 			State->State.RemoteState = NewState.RemoteState;
@@ -2412,19 +2561,35 @@ bool CheckLFSLockable(const FString& InPathToGitBinary, const FString& InReposit
 
 bool FetchRemote(const FString& InPathToGitBinary, const FString& InPathToRepositoryRoot, bool InUsingGitLfsLocking, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
 {
-	// Force refresh lock states
-	if (InUsingGitLfsLocking)
-	{
-		TMap<FString, FString> Locks;
-		GetAllLocks(InPathToRepositoryRoot, InPathToGitBinary, OutErrorMessages, Locks, true);
-	}
 	TArray<FString> Params{"--no-tags"};
-	// fetch latest repo
-	// TODO specify branches?
-
 	Params.Add(TEXT("--prune"));
 	return RunCommand(TEXT("fetch"), InPathToGitBinary, InPathToRepositoryRoot, Params,
 					  FGitSourceControlModule::GetEmptyStringArray(), OutResults, OutErrorMessages);
+}
+
+bool GetNumRevisionsBehindOrigin(const FString& InPathToGitBinary, const FString& InRepositoryRoot, int& NumRevisionsBehind, TArray<FString>& OutErrorMessages)
+{
+	TArray<FString> OutResults;
+	TArray<FString> OutErrorMesssages;
+	TArray<FString> Params{ "--abbrev-ref HEAD" };
+	bool success = RunCommand(TEXT("rev-parse"), InPathToGitBinary, InRepositoryRoot, Params, FGitSourceControlModule::GetEmptyStringArray(), OutResults, OutErrorMesssages);
+	if (!success)
+	{
+		return false;
+	}
+
+	const FString BranchRef = OutResults[0];
+	Params = { FString::Printf(TEXT("--count HEAD..origin/%s"), *BranchRef) };
+	OutResults.Empty();
+	success = RunCommand(TEXT("rev-list"), InPathToGitBinary, InRepositoryRoot, Params, FGitSourceControlModule::GetEmptyStringArray(), OutResults, OutErrorMesssages);
+	if (!success)
+	{
+		return false;
+	}
+
+	const FString Number = OutResults[0];
+	NumRevisionsBehind = FCString::Atoi(*OutResults[0]);
+	return true;
 }
 
 bool PullOrigin(const FString& InPathToGitBinary, const FString& InPathToRepositoryRoot, const TArray<FString>& InFiles, TArray<FString>& OutFiles,
@@ -2560,6 +2725,124 @@ TSharedPtr<ISourceControlRevision, ESPMode::ThreadSafe> GetOriginRevisionOnBranc
 
 	return nullptr;
 }
+
+void SyncAssetsFromBranch(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FAssetData>& SelectedAssets, const FString& BranchName)
+{
+	TArray<FString> FilesToDiff;
+
+	for (const FAssetData& AssetData : SelectedAssets)
+	{
+		FString AbsoluteFilePath = SourceControlHelpers::PackageFilename(AssetData.PackageName.ToString());		
+		FilesToDiff.Add(AbsoluteFilePath);
+	}
+
+	TArray<FString> DiffResults;
+	TArray<FString> ErrorMessages;
+	TArray<FString> DiffParametersLog{ TEXT("--pretty="), TEXT("--name-only"), FString::Printf(TEXT("HEAD..%s"), *BranchName), TEXT(""), TEXT("--") };
+	RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DiffParametersLog, FilesToDiff, DiffResults, ErrorMessages);
+
+	// DiffResults is repo relative and we need to be
+	// in absolute so we can compare against FilesToSync
+	AbsoluteFilenames(InRepositoryRoot, DiffResults);
+
+	const TArray<FString> FilesToSync = DiffResults;
+
+	if (!FilesToSync.IsEmpty())
+	{
+		// Source control checkout is lock the file and mark for read.
+		FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+		if (!GitSourceControl)
+		{
+			return;
+		}
+		FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
+
+		TArray<FString> FilesToLock;
+		TArray<FString> UneditableAssets;
+
+		TArray<TSharedRef<ISourceControlState, ESPMode::ThreadSafe>> OutStates;
+		Provider.GetState(FilesToSync, OutStates, EStateCacheUsage::ForceUpdate);
+
+		FString FilePath;
+		for (const auto& SourceControlState : OutStates)
+		{
+			FilePath = SourceControlState->GetFilename();
+			if (SourceControlState->CanCheckout())
+			{
+				FilesToLock.Add(FilePath);
+			}
+			else if (!SourceControlState->IsCheckedOut())
+			{
+				UE_LOG(LogSourceControl, Warning, TEXT("File %s is not checked out, and cannot be checked out - failed to sync."), *FilePath);
+				UneditableAssets.Add(FilePath);
+			}
+		}
+
+		if (UneditableAssets.Num() != 0)
+		{
+			FString JoinedFiles = FString::Join(UneditableAssets, TEXT("\n"));
+			FMessageDialog::Open(EAppMsgCategory::Error, EAppMsgType::Ok, FText::Format(LOCTEXT("FailedBranchSync", "Failed to sync file from branch {0} because the following files cannot be checked out \n{1}"), { FText::FromString(BranchName), FText::FromString(JoinedFiles) }));
+			return;
+		}
+
+		Provider.Execute(ISourceControlOperation::Create<FCheckOut>(), FilesToLock);
+
+		const bool bOperationSuccess = USourceControlHelpers::ApplyOperationAndReloadPackages(FilesToSync,
+			[&InPathToGitBinary, &InRepositoryRoot, &BranchName, &FilesToSync](const TArray<FString>&)
+		{
+			// "checkout" in the context of git will download the file whereas "checkout"
+			// in the context of Unreal Engine/Perforce will add a lock and make it writable
+			TArray<FString> Results;
+			TArray<FString> Errors;
+			const FString GitCommand = TEXT("checkout");
+			bool bCommandSuccess = RunCommand(GitCommand, InPathToGitBinary, InRepositoryRoot, { BranchName, TEXT("--") }, FilesToSync, Results, Errors);
+
+			if (!bCommandSuccess)
+			{
+				UE_LOG(LogSourceControl, Error, TEXT("Git command %s failed"), *GitCommand);
+				for (const auto& Error : Errors)
+				{
+					UE_LOG(LogSourceControl, Error, TEXT("%s"), *Error);
+				}
+			}
+			return bCommandSuccess;
+		});
+
+		if (bOperationSuccess)
+		{
+			const FText Message = FText::Format(LOCTEXT("SyncAssetsFromBranchSuccess", "Successfully reverted file(s) locally to match status branch: {0}\n\nThis change has not be committed."), FText::FromString(BranchName));
+			FMessageDialog::Open(EAppMsgCategory::Success, EAppMsgType::Ok, Message);
+		}
+		else
+		{
+			const FText Message = LOCTEXT("SyncAssetsFromBranchFailedGitCheckout", "Revert To Status Branch failed - git checkout failed. See the log for details and carefully review all files");
+			FMessageDialog::Open(EAppMsgCategory::Error, EAppMsgType::Ok, Message);
+		}
+	}
+	else
+	{
+		const FText Message = FText::Format(LOCTEXT("SyncAssetsFromBranchAssetsUnchanged", "The selected file(s) were unchanged because the local file matches status branch: {0}"), FText::FromString(BranchName));
+		FMessageDialog::Open(EAppMsgCategory::Info, EAppMsgType::Ok, Message);
+	}
+}
+
+// [DIVERGENCE]
+TOptional<bool> IsAtLatestRevision(const FString& PathToGitBinary, const FString& PathToRepositoryRoot)
+{
+	TArray<FString> ErrorMessages;
+	int NumRevisionsBehind = 0;
+	const bool bSuccess = GitSourceControlUtils::GetNumRevisionsBehindOrigin(PathToGitBinary, PathToRepositoryRoot, NumRevisionsBehind, ErrorMessages);
+
+	if (bSuccess)
+	{
+		return TOptional<bool>(NumRevisionsBehind == 0);
+	}
+	else
+	{
+		return TOptional<bool>();
+	}
+}
+// [END DIVERGENCE]
 
 } // namespace GitSourceControlUtils
 

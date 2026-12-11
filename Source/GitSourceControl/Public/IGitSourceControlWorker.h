@@ -26,6 +26,11 @@ public:
 	 * @returns true if states were updated
 	 */
 	virtual bool UpdateStates() const = 0;
+
+	/**
+	 * Does this worker change the repository (working tree, index, refs or locks)?
+	 */
+	virtual bool DoesMutate() const { return false; }
 };
 
 typedef TSharedRef<IGitSourceControlWorker, ESPMode::ThreadSafe> FGitSourceControlWorkerRef;

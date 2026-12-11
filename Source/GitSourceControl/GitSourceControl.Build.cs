@@ -21,7 +21,12 @@ public class GitSourceControl : ModuleRules
 				"UnrealEd",
 				"SourceControl",
 				"SourceControlWindows",
-				"Projects"
+				"Projects",
+				"Engine",
+				// [DIVERGENCE] GitBranchStateCache client
+				"HTTP",
+				"Json",
+				// [END DIVERGENCE]
 			}
 		);
 

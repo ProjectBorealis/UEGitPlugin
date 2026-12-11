@@ -112,6 +112,12 @@ public:
 	/** If true, this command will be automatically cleaned up in Tick() */
 	bool bAutoDelete;
 
+	/** If true, ReturnResults() has already run the completion delegate */
+	bool bResultsReturned;
+
+	/** If true, this command paused the background refresh runner and must resume it when it finishes */
+	bool bPausedBackgroundRefresh;
+
 	/** Whether we are running multi-treaded or not*/
 	EConcurrency::Type Concurrency;
 
@@ -128,4 +134,7 @@ public:
 
 	/** Branch names for status queries */
 	TArray< FString > StatusBranchNames;
+	
+	uint32 LockStateGenerationAtIssue = 0; //save the value of Provider::LockStateGeneration when this command is issued. Used to discard stale status snapshots.
+	
 };

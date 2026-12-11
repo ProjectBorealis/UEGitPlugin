@@ -12,9 +12,12 @@
 #include "GitSourceControlModule.h"
 #include "GitSourceControlCommand.h"
 #include "GitSourceControlUtils.h"
-#include "SourceControlHelpers.h"
+#include "GitSourceControlState.h"
+#include "GitBackgroundLock.h"
+#include "GitSourceControlLog.h"
 #include "Logging/MessageLog.h"
 #include "Misc/MessageDialog.h"
+#include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "GenericPlatform/GenericPlatformFile.h"
 #if ENGINE_MAJOR_VERSION >= 5
@@ -27,6 +30,38 @@
 
 #define LOCTEXT_NAMESPACE "GitSourceControl"
 
+/** True if a mutating command was issued or applied since the snapshot started; game thread only. */
+	static bool IsStatusSnapshotStale(uint32 LockStateGenerationAtIssue)
+	{
+		FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+		if (Provider.LockStateGeneration.load() != LockStateGenerationAtIssue)
+		{
+			Provider.bRefreshAfterStaleState = true; // re-poll so the discarded files get fresh state
+			return true;
+		}
+		return false;
+	}
+
+bool FGitSourceControlWorker::UpdateStates() const
+{
+	return GitSourceControlUtils::UpdateCachedStates(States);
+}
+
+void ReconcileWorkerStateWithStatusUpdate(const TMap<FString, FGitSourceControlState>& UpdatedStates, TMap<const FString, FGitState>& States)
+{
+	// Keep our known lock state updates.
+	TMap<const FString, FGitState> LockStateCopy = States;
+
+	GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
+
+	// Set the lock states back, UpdateStatus doesn't know about locks, so it will have written locks back to "Unset".
+	for (const auto& State : LockStateCopy)
+	{
+		States[State.Key].LockState = State.Value.LockState;
+		States[State.Key].LockUser = State.Value.LockUser;
+	}
+}
+
 FName FGitConnectWorker::GetName() const
 {
 	return "Connect";
@@ -34,6 +69,8 @@ FName FGitConnectWorker::GetName() const
 
 bool FGitConnectWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitConnectWorker::Execute);
+
 	// The connect worker checks if we are connected to the remote server.
 	check(InCommand.Operation->GetName() == GetName());
 	TSharedRef<FConnect, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FConnect>(InCommand.Operation);
@@ -98,6 +135,8 @@ FName FGitCheckOutWorker::GetName() const
 
 bool FGitCheckOutWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitCheckOutWorker::Execute);
+
 	// If we have nothing to process, exit immediately
 	if (InCommand.Files.Num() == 0)
 	{
@@ -123,33 +162,73 @@ bool FGitCheckOutWorker::Execute(FGitSourceControlCommand& InCommand)
 		return InCommand.bCommandSuccessful;
 	}
 
-	const bool bSuccess = GitSourceControlUtils::RunLFSCommand(TEXT("lock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), LockableRelativeFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+	TArray<FString> AbsoluteFiles;
+	AbsoluteFiles.Reserve(LockableRelativeFiles.Num());
+	FString GitPath = InCommand.PathToGitRoot;
+	Algo::Transform(LockableRelativeFiles, AbsoluteFiles, [&InCommand](const FString& RelativeFile)
+		{
+			FString AbsoluteFilePath = FPaths::Combine(InCommand.PathToGitRoot, RelativeFile);
+			FPaths::NormalizeFilename(AbsoluteFilePath);
+			return AbsoluteFilePath;
+		});
+
+	// [DIVERGENCE] Lock in the background when a quick check says the lock will succeed, so moving an actor does not wait on
+	// git lfs lock. A failed background lock asks the user to revert or keep the change. Anything else takes the blocking path.
+	// const bool bSuccess = GitSourceControlUtils::RunLFSCommand(TEXT("lock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), LockableRelativeFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+	FString BlockingLockReason;
+	const bool bLockInBackground = GitBackgroundLock::CanLockInBackground(InCommand.PathToGitRoot, InCommand.PathToGitBinary, AbsoluteFiles, BlockingLockReason);
+	if (bLockInBackground)
+	{
+		// Registered now so an unlock of these files waits for it, but started from UpdateStates
+		UE_LOG(LogGitSourceControl, Log, TEXT("[%s] Locking %d files in the background"), GitSourceControlLog::GetThreadLabel(), LockableRelativeFiles.Num());
+		BackgroundLockTicket = GitBackgroundLock::RegisterLock(LockableRelativeFiles);
+		BackgroundLockGitRoot = InCommand.PathToGitRoot;
+		BackgroundLockGitBinary = InCommand.PathToGitBinary;
+		BackgroundLockFiles = LockableRelativeFiles;
+	}
+	else
+	{
+		UE_LOG(LogGitSourceControl, Log, TEXT("[%s] Locking %d files and waiting: %s"), GitSourceControlLog::GetThreadLabel(), LockableRelativeFiles.Num(), *BlockingLockReason);
+		GitBackgroundLock::WaitForBackgroundLocks(LockableRelativeFiles);
+	}
+	const bool bSuccess = bLockInBackground || GitSourceControlUtils::RunLfsLockOperation(true, InCommand.PathToGitRoot, InCommand.PathToGitBinary, LockableRelativeFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+	// [END DIVERGENCE]
 	InCommand.bCommandSuccessful = bSuccess;
 	const FString& LockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
+
 	if (bSuccess)
 	{
-		TArray<FString> AbsoluteFiles;
-		for (const auto& RelativeFile : RelativeFiles)
+		for (const FString& AboluteFile : AbsoluteFiles)
 		{
-			FString AbsoluteFile = FPaths::Combine(InCommand.PathToGitRoot, RelativeFile);
-			FGitLockedFilesCache::AddLockedFile(AbsoluteFile, LockUser);
-			FPaths::NormalizeFilename(AbsoluteFile);
-			AbsoluteFiles.Add(AbsoluteFile);
+			FGitState& State = States.FindOrAdd(AboluteFile);
+			State.TreeState = ETreeState::Unset;
+			State.RemoteState = ERemoteState::Unset;
+			State.LockState = ELockState::Locked;
+			State.LockUser = LockUser;
 		}
-
-		GitSourceControlUtils::CollectNewStates(AbsoluteFiles, States, EFileState::Unset, ETreeState::Unset, ELockState::Locked);
-		for (auto& State : States)
-		{
-			State.Value.LockUser = LockUser;
-		}
+	}
+	else
+	{
+		// [DIVERGENCE] RunCommand replaces the array it is given, so refreshing into ErrorMessages would drop each file's reason for the failure
+		// InCommand.bCommandSuccessful &= GitSourceControlUtils::RefreshLocks(InCommand.Files, InCommand.PathToGitRoot, InCommand.PathToGitBinary, InCommand.ResultInfo.ErrorMessages, States);
+		TArray<FString> RefreshErrors;
+		InCommand.bCommandSuccessful &= GitSourceControlUtils::RefreshLocks(InCommand.Files, InCommand.PathToGitRoot, InCommand.PathToGitBinary, RefreshErrors, States);
+		InCommand.ResultInfo.ErrorMessages += RefreshErrors;
+		// [END DIVERGENCE]
 	}
 
 	return InCommand.bCommandSuccessful;
 }
 
+// Runs on the game thread once the command finished
 bool FGitCheckOutWorker::UpdateStates() const
 {
-	return GitSourceControlUtils::UpdateCachedStates(States);
+	const bool bUpdated = FGitSourceControlWorker::UpdateStates();
+	if (BackgroundLockTicket != 0)
+	{
+		GitBackgroundLock::LockFiles(BackgroundLockGitRoot, BackgroundLockGitBinary, BackgroundLockFiles, BackgroundLockTicket);
+	}
+	return bUpdated;
 }
 
 static FText ParseCommitResults(const TArray<FString>& InResults)
@@ -171,17 +250,56 @@ const FText EmptyCommitMsg;
 
 bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitCheckInWorker::Execute);
+
 	check(InCommand.Operation->GetName() == GetName());
 
 	TSharedRef<FCheckIn, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FCheckIn>(InCommand.Operation);
-
+		
+	FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+	
+	//wait for background locks that are still running
+	if (InCommand.bUsingGitLfsLocking)
+	{
+		GitBackgroundLock::WaitForBackgroundLocks(
+			GitSourceControlUtils::RelativeFilenames(InCommand.Files, InCommand.PathToGitRoot));
+	}
+	
 	// make a temp file to place our commit message in
 	bool bDoCommit = InCommand.Files.Num() > 0;
 	const FText& CommitMsg = bDoCommit ? Operation->GetDescription() : EmptyCommitMsg;
 	FGitScopedTempFile CommitMsgFile(CommitMsg);
 	if (CommitMsgFile.GetFilename().Len() > 0)
 	{
-		FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+		// Fetch so we can check if there are pending commits to pull.
+		bool success = GitSourceControlUtils::FetchRemote(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, false,
+			InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+
+		// We don't want to allow UE to pull changes, it might be something we add support for in future, but right now this git plugin rebases, and it's causing content teams lots of grief.
+		// so if we've got pending commits on remote, just bail.
+		int NumRevisionsBehind = 0;
+		success = GitSourceControlUtils::GetNumRevisionsBehindOrigin(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, NumRevisionsBehind, InCommand.ResultInfo.ErrorMessages);
+
+		if (!success)
+		{
+			FText CommitFailedMessage(LOCTEXT("GitCommit_FetchFailed_Msg", "Git Commit failed to check for remote changes\nPlease check your internet connection and try again."));
+			FText CommitFailedTitle(LOCTEXT("GitCommit_FetchFailed_Title", "Git Commit failed"));
+			FMessageDialog::Open(EAppMsgType::Ok, CommitFailedMessage, CommitFailedTitle);
+			UE_LOG(LogSourceControl, Log, TEXT("Commit failed because we couldn't fetch remote status."));
+
+			InCommand.bCommandSuccessful = false;
+			return false;
+		}
+
+		if (NumRevisionsBehind > 0)
+		{
+			FText CommitFailedMessage(LOCTEXT("GitCommit_OutOfDate_Msg", "Git Commit failed because there are newer revisions available on remote.\nPlease close Unreal Engine, update through GitHub Desktop and try again."));
+			FText CommitFailedTitle(LOCTEXT("GitCommit_OutOfDate_Title", "Git Commit failed - Out Of Date"));
+			FMessageDialog::Open(EAppMsgType::Ok, CommitFailedMessage, CommitFailedTitle);
+			UE_LOG(LogSourceControl, Log, TEXT("Commit failed because there are newer revisions available on remote."));
+			InCommand.bCommandSuccessful = false;
+			return false;
+		}
 
 		if (bDoCommit)
 		{
@@ -321,11 +439,19 @@ bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 			InCommand.bCommandSuccessful = true;
 		}
 
-		// git-lfs: unlock files
-		if (InCommand.bUsingGitLfsLocking)
+		if (InCommand.bCommandSuccessful)
 		{
-			// If we successfully pushed (or didn't need to push), unlock the files marked for check in
-			if (InCommand.bCommandSuccessful)
+			for (const auto& File : InCommand.Files)
+			{
+				FGitState& State = States.FindOrAdd(File);
+				State.TreeState = ETreeState::Unmodified;
+				State.RemoteState = ERemoteState::Unset;
+				State.LockState = ELockState::NotLocked;
+				State.LockUser = "";
+			}
+
+			// git-lfs: unlock files
+			if (InCommand.bUsingGitLfsLocking)
 			{
 				// unlock files: execute the LFS command on relative filenames
 				// (unlock only locked files, that is, not Added files)
@@ -338,15 +464,22 @@ bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 					if (FilesToUnlock.Num() > 0)
 					{
 						// Not strictly necessary to succeed, so don't update command success
-						const bool bUnlockSuccess = GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary,
-																						 FGitSourceControlModule::GetEmptyStringArray(), FilesToUnlock,
-																						 InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-						if (bUnlockSuccess)
+						// [DIVERGENCE] One request for every file through GitLfsCache when it offers locks/batch
+						// const bool bUnlockSuccess = GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary,
+						// 	FGitSourceControlModule::GetEmptyStringArray(), FilesToUnlock,
+						// 	InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+						const bool bUnlockSuccess = GitSourceControlUtils::RunLfsLockOperation(false, InCommand.PathToGitRoot, InCommand.PathToGitBinary, FilesToUnlock,
+							InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+						// [END DIVERGENCE]
+
+						if (!bUnlockSuccess)
 						{
-							for (const auto& File : LockedFiles)
-							{
-								FGitLockedFilesCache::RemoveLockedFile(File);
-							}
+							// [DIVERGENCE] RunCommand replaces the array it is given, so refreshing into ErrorMessages would drop each file's reason for the failure
+							// InCommand.bCommandSuccessful &= GitSourceControlUtils::RefreshLocks(InCommand.Files, InCommand.PathToGitRoot, InCommand.PathToGitBinary, InCommand.ResultInfo.ErrorMessages, States);
+							TArray<FString> RefreshErrors;
+							InCommand.bCommandSuccessful &= GitSourceControlUtils::RefreshLocks(InCommand.Files, InCommand.PathToGitRoot, InCommand.PathToGitBinary, RefreshErrors, States);
+							InCommand.ResultInfo.ErrorMessages += RefreshErrors;
+							// [END DIVERGENCE]
 						}
 					}
 				}
@@ -373,7 +506,7 @@ bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 															   FilesToCheckIn.Array(), InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 		if (bSuccess)
 		{
-			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
+			ReconcileWorkerStateWithStatusUpdate(UpdatedStates, States);
 		}
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 		return InCommand.bCommandSuccessful;
@@ -384,11 +517,6 @@ bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 	return false;
 }
 
-bool FGitCheckInWorker::UpdateStates() const
-{
-	return GitSourceControlUtils::UpdateCachedStates(States);
-}
-
 FName FGitMarkForAddWorker::GetName() const
 {
 	return "MarkForAdd";
@@ -396,6 +524,8 @@ FName FGitMarkForAddWorker::GetName() const
 
 bool FGitMarkForAddWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitMarkForAddWorker::Execute);
+
 	// If we have nothing to process, exit immediately
 	if (InCommand.Files.Num() == 0)
 	{
@@ -416,17 +546,12 @@ bool FGitMarkForAddWorker::Execute(FGitSourceControlCommand& InCommand)
 		bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 		if (bSuccess)
 		{
-			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
+			ReconcileWorkerStateWithStatusUpdate(UpdatedStates, States);
 		}
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 	}
 
 	return InCommand.bCommandSuccessful;
-}
-
-bool FGitMarkForAddWorker::UpdateStates() const
-{
-	return GitSourceControlUtils::UpdateCachedStates(States);
 }
 
 FName FGitDeleteWorker::GetName() const
@@ -436,6 +561,8 @@ FName FGitDeleteWorker::GetName() const
 
 bool FGitDeleteWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitDeleteWorker::Execute);
+
 	// If we have nothing to process, exit immediately
 	if (InCommand.Files.Num() == 0)
 	{
@@ -456,7 +583,7 @@ bool FGitDeleteWorker::Execute(FGitSourceControlCommand& InCommand)
 		bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 		if (bSuccess)
 		{
-			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
+			ReconcileWorkerStateWithStatusUpdate(UpdatedStates, States);
 		}
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 	}
@@ -464,47 +591,45 @@ bool FGitDeleteWorker::Execute(FGitSourceControlCommand& InCommand)
 	return InCommand.bCommandSuccessful;
 }
 
-bool FGitDeleteWorker::UpdateStates() const
-{
-	return GitSourceControlUtils::UpdateCachedStates(States);
-}
-
-
-// Get lists of Missing files (ie "deleted"), Modified files, and "other than Added" Existing files
-void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& OutMissingFiles, TArray<FString>& OutAllExistingFiles, TArray<FString>& OutOtherThanAddedExistingFiles)
+void GroupFileCommandsForRevert(const TArray<FString>& InFiles, TArray<FString>& FilesToRemove, TArray<FString>& FilesToCheckout, TArray<FString>& FilesToReset, TArray<FString>& IgnoredFiles, TArray<FString>& FilesToDelete)
 {
 	FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
 	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
 
-	const TArray<FString> Files = (InFiles.Num() > 0) ? (InFiles) : (Provider.GetFilesInCache());
-
 	TArray<TSharedRef<ISourceControlState, ESPMode::ThreadSafe>> LocalStates;
-	Provider.GetState(Files, LocalStates, EStateCacheUsage::Use);
+	Provider.GetState(InFiles, LocalStates, EStateCacheUsage::Use);
 	for (const auto& State : LocalStates)
 	{
-		if (FPaths::FileExists(State->GetFilename()))
+		if (State->IsAdded())
 		{
-			if (State->IsAdded())
+			if (FPaths::FileExists(State->GetFilename()))
 			{
-				OutAllExistingFiles.Add(State->GetFilename());
+				// Git rm won't delete the file because the engine still has it in use, and reset won't work on a file which doesn't exist on disk
+				// so we have to delete it ourselves, and then remove it from the index.
+				if (USourceControlPreferences::ShouldDeleteNewFilesOnRevert())
+				{
+					FilesToDelete.Add(State->GetFilename());
+					FilesToRemove.Add(State->GetFilename());
+				}
+				else
+				{
+					FilesToReset.Add(State->GetFilename());
+				}
 			}
-			else if (State->IsModified())
+			else
 			{
-				OutOtherThanAddedExistingFiles.Add(State->GetFilename());
-				OutAllExistingFiles.Add(State->GetFilename());
-			}
-			else if (State->CanRevert()) // for locked but unmodified files
-			{
-				OutOtherThanAddedExistingFiles.Add(State->GetFilename());
+				// When you delete a file through content browser, UE will send a revert command to allow us to clean up the stage state.
+				FilesToRemove.Add(State->GetFilename());
 			}
 		}
-		else
+		// Checkout to head will reset the file back to what it is in your current commit, and reset the index.
+		else if (State->CanRevert())
 		{
-			// If already queued for deletion, don't try to delete again
-			if (State->IsSourceControlled() && !State->IsDeleted())
-			{
-				OutMissingFiles.Add(State->GetFilename());
-			}
+			FilesToCheckout.Add(State->GetFilename());
+		}
+		else if (State->IsIgnored() || State->IsCurrent())
+		{
+			IgnoredFiles.Add(State->GetFilename());
 		}
 	}
 }
@@ -516,106 +641,112 @@ FName FGitRevertWorker::GetName() const
 
 bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitRevertWorker::Execute);
+
 	InCommand.bCommandSuccessful = true;
 
 	// Filter files by status
-	TArray<FString> MissingFiles;
-	TArray<FString> AllExistingFiles;
-	TArray<FString> OtherThanAddedExistingFiles;
-	GetMissingVsExistingFiles(InCommand.Files, MissingFiles, AllExistingFiles, OtherThanAddedExistingFiles);
-
-	const bool bRevertAll = InCommand.Files.Num() < 1;
+	const bool bRevertAll = InCommand.Files.Num() == 0;
 	if (bRevertAll)
 	{
-		TArray<FString> Parms;
-		Parms.Add(TEXT("--hard"));
-		InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Parms, FGitSourceControlModule::GetEmptyStringArray(), InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+		TArray<FString> Params;
+		Params.Add(TEXT("--hard"));
+		InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Params, FGitSourceControlModule::GetEmptyStringArray(), InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 
-		Parms.Reset(2);
-		Parms.Add(TEXT("-f")); // force
-		Parms.Add(TEXT("-d")); // remove directories
-		InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("clean"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Parms, FGitSourceControlModule::GetEmptyStringArray(), InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+		Params.Reset(2);
+		Params.Add(TEXT("-f")); // force
+		Params.Add(TEXT("-d")); // remove directories
+		InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("clean"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Params, FGitSourceControlModule::GetEmptyStringArray(), InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	}
 	else
 	{
-		if (MissingFiles.Num() > 0)
+		TArray<FString> FilesToRemove;
+		TArray<FString> FilesToCheckout;
+		TArray<FString> FilesToReset;
+		TArray<FString> IgnoredFiles;
+		TArray<FString> FilesToDelete;
+		GroupFileCommandsForRevert(InCommand.Files, FilesToRemove, FilesToCheckout, FilesToReset, IgnoredFiles, FilesToDelete);
+
+		// Verify we haven't missed performing an operation on any file passed on for revert
+		ensure(FilesToRemove.Num() + FilesToCheckout.Num() + FilesToReset.Num() + IgnoredFiles.Num() == InCommand.Files.Num());
+
+		for (const FString& FileName : FilesToDelete)
+		{
+			bool RequireExists = true;
+			bool EvenReadOnly = true;
+			IFileManager::Get().Delete(*FileName, RequireExists, EvenReadOnly);
+		}
+		if (FilesToReset.Num() > 0)
+		{
+			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), FilesToReset, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+		}
+		if (FilesToRemove.Num() > 0)
 		{
 			// "Added" files that have been deleted needs to be removed from revision control
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("rm"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), MissingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("rm"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), FilesToRemove, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 		}
-		if (AllExistingFiles.Num() > 0)
+		if (FilesToCheckout.Num() > 0)
 		{
-			// reset and revert any changes already added to the index
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-		}
-		if (OtherThanAddedExistingFiles.Num() > 0)
-		{
-			// revert any changes in working copy (this would fails if the asset was in "Added" state, since after "reset" it is now "untracked")
-			// may need to try a few times due to file locks from prior operations
-			bool CheckoutSuccess = false;
-			int32 Attempts = 10;
-			while( Attempts-- > 0 )
-			{
-				CheckoutSuccess = GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), OtherThanAddedExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-				if (CheckoutSuccess)
-				{
-					break;
-				}
-
-				FPlatformProcess::Sleep(0.1f);
-			}
-			
-			InCommand.bCommandSuccessful &= CheckoutSuccess;
+			// HEAD param allows us to re-pull files which have been deleted.
+			TArray<FString> Params;
+			Params.Add(TEXT("HEAD"));
+			// Checkout back to the last commit for any modified files.
+			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Params, FilesToCheckout, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 		}
 	}
 
+	// This is all the files we "asked" to revert, in the case of InCommand.Files everything *should* be changed
+	// in the case where we didn't pass in any files, we ran a revert on the repository root, so we should refresh everything
+	const TArray<FString>& RequestedReverts = bRevertAll ? FGitSourceControlModule::Get().GetProvider().GetFilesInCache() : InCommand.Files;
 	if (InCommand.bUsingGitLfsLocking)
 	{
 		// unlock files: execute the LFS command on relative filenames
-		// (unlock only locked files, that is, not Added files)
 		TArray<FString> LockedFiles;
-		GitSourceControlUtils::GetLockedFiles(OtherThanAddedExistingFiles, LockedFiles);
+		GitSourceControlUtils::GetLockedFiles(RequestedReverts, LockedFiles);
 		if (LockedFiles.Num() > 0)
 		{
+			// TODO: Can we actually run "unlock" on multiple files in one command?
+			// This seems like a bug
 			const TArray<FString>& RelativeFiles = GitSourceControlUtils::RelativeFilenames(LockedFiles, InCommand.PathToGitRoot);
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), RelativeFiles,
-																				 InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			// [DIVERGENCE] One request for every file through GitLfsCache when it offers locks/batch
+			// InCommand.bCommandSuccessful &= GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), RelativeFiles,
+			// 																	 InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunLfsLockOperation(false, InCommand.PathToGitRoot, InCommand.PathToGitBinary, RelativeFiles,
+																					   InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			// [END DIVERGENCE]
 			if (InCommand.bCommandSuccessful)
 			{
-				for (const auto& File : LockedFiles)
+				for (const FString& AboluteFile : LockedFiles)
 				{
-					FGitLockedFilesCache::RemoveLockedFile(File);
+					FGitState& State = States.FindOrAdd(AboluteFile);
+					State.TreeState = ETreeState::Unmodified;
+					State.RemoteState = ERemoteState::Unset;
+					State.LockState = ELockState::NotLocked;
+					State.LockUser = "";
 				}
 			}
+			else
+			{
+				// [DIVERGENCE] RunCommand replaces the array it is given, so refreshing into ErrorMessages would drop each file's reason for the failure
+				// InCommand.bCommandSuccessful &= GitSourceControlUtils::RefreshLocks(LockedFiles, InCommand.PathToGitRoot, InCommand.PathToGitBinary, InCommand.ResultInfo.ErrorMessages, States);
+				TArray<FString> RefreshErrors;
+				InCommand.bCommandSuccessful &= GitSourceControlUtils::RefreshLocks(LockedFiles, InCommand.PathToGitRoot, InCommand.PathToGitBinary, RefreshErrors, States);
+				InCommand.ResultInfo.ErrorMessages += RefreshErrors;
+				// [END DIVERGENCE]
+			}
 		}
-	}
-
-	// If no files were specified (full revert), refresh all relevant files instead of the specified files (which is an empty list in full revert)
-	// This is required so that files that were "Marked for add" have their status updated after a full revert.
-	TArray<FString> FilesToUpdate = InCommand.Files;
-	if (InCommand.Files.Num() <= 0)
-	{
-		for (const auto& File : MissingFiles) FilesToUpdate.Add(File);
-		for (const auto& File : AllExistingFiles) FilesToUpdate.Add(File);
-		for (const auto& File : OtherThanAddedExistingFiles) FilesToUpdate.Add(File);
 	}
 
 	// now update the status of our files
 	TMap<FString, FGitSourceControlState> UpdatedStates;
-	bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, FilesToUpdate, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
+	bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, RequestedReverts, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 	if (bSuccess)
 	{
-		GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
+		ReconcileWorkerStateWithStatusUpdate(UpdatedStates, States);
 	}
 	GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 
 	return InCommand.bCommandSuccessful;
-}
-
-bool FGitRevertWorker::UpdateStates() const
-{
-	return GitSourceControlUtils::UpdateCachedStates(States);
 }
 
 FName FGitSyncWorker::GetName() const
@@ -625,6 +756,17 @@ FName FGitSyncWorker::GetName() const
 
 bool FGitSyncWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitSyncWorker::Execute);
+
+	FText SyncNotAllowedMessage(LOCTEXT("GitSync_NotAllowed_Msg", "Please exit Unreal Engine and update through GitHub Desktop to get latest changes."));
+	FText SyncNotAllowedTitle(LOCTEXT("GitSync_NotAllowed_Title", "Synching is not allowed"));
+	FMessageDialog::Open(EAppMsgType::Ok, SyncNotAllowedMessage, SyncNotAllowedTitle);
+	UE_LOG(LogSourceControl, Log, TEXT("Sync cancelled - not allowed."));
+
+	InCommand.bCommandSuccessful = false;
+	return false;
+
+	/*
 	TArray<FString> Results;
 	const bool bFetched = GitSourceControlUtils::FetchRemote(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, false, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	if (!bFetched)
@@ -646,11 +788,7 @@ bool FGitSyncWorker::Execute(FGitSourceControlCommand& InCommand)
 	GitSourceControlUtils::GetCommitInfo(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.CommitId, InCommand.CommitSummary);
 
 	return InCommand.bCommandSuccessful;
-}
-
-bool FGitSyncWorker::UpdateStates() const
-{
-	return GitSourceControlUtils::UpdateCachedStates(States);
+	*/
 }
 
 FName FGitFetch::GetName() const
@@ -671,6 +809,10 @@ FName FGitFetchWorker::GetName() const
 
 bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitFetchWorker::Execute);
+	
+	LockStateGenerationAtIssue = InCommand.LockStateGenerationAtIssue;
+
 	InCommand.bCommandSuccessful = GitSourceControlUtils::FetchRemote(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking,
 																	  InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	if (!InCommand.bCommandSuccessful)
@@ -681,18 +823,36 @@ bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 	check(InCommand.Operation->GetName() == GetName());
 	TSharedRef<FGitFetch, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FGitFetch>(InCommand.Operation);
 
+	// A mutating operation cancels us when it starts. Skip the status refresh, it would be stale by the time it lands.
+	if (InCommand.IsCanceled())
+	{
+		InCommand.bCommandSuccessful = false;
+		return false;
+	}
+
 	if (Operation->bUpdateStatus)
 	{
 		// Now update the status of all our files
 		const TArray<FString> ProjectDirs = GitSourceControlUtils::GetSourceControlledAssetPaths();
 
 		TMap<FString, FGitSourceControlState> UpdatedStates;
+		
+		
+		GitSourceControlUtils::RefreshLocks(FGitSourceControlModule::GetEmptyStringArray(), InCommand.PathToRepositoryRoot, InCommand.PathToGitBinary, InCommand.ResultInfo.ErrorMessages, States);
 		InCommand.bCommandSuccessful = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking,
 																			  ProjectDirs, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
+		// The status was gathered while a mutating operation may have been running: drop it rather than
+		// stomp the mutation's results. This includes the lock states RefreshLocks() wrote into States.
+		if (InCommand.IsCanceled())
+		{
+			States.Empty();
+			InCommand.bCommandSuccessful = false;
+			return false;
+		}
 		if (InCommand.bCommandSuccessful)
 		{
-			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
+			ReconcileWorkerStateWithStatusUpdate(UpdatedStates, States);
 		}
 	}
 
@@ -701,6 +861,12 @@ bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 
 bool FGitFetchWorker::UpdateStates() const
 {
+	FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+	if (!States.IsEmpty() && IsStatusSnapshotStale(LockStateGenerationAtIssue))
+	{
+		UE_LOG(LogSourceControl, Log, TEXT("Discarding status refresh: lock state changed while it was running"));
+		return false;
+	}
 	return GitSourceControlUtils::UpdateCachedStates(States);
 }
 
@@ -711,7 +877,11 @@ FName FGitUpdateStatusWorker::GetName() const
 
 bool FGitUpdateStatusWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitUpdateStatusWorker::Execute);
+
 	check(InCommand.Operation->GetName() == GetName());
+	
+	LockStateGenerationAtIssue = InCommand.LockStateGenerationAtIssue;
 
 	TSharedRef<FUpdateStatus, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FUpdateStatus>(InCommand.Operation);
 
@@ -767,7 +937,16 @@ bool FGitUpdateStatusWorker::Execute(FGitSourceControlCommand& InCommand)
 
 bool FGitUpdateStatusWorker::UpdateStates() const
 {
-	bool bUpdated = GitSourceControlUtils::UpdateCachedStates(States);
+	// Drop file states captured before a mutation landed; history is still valid.
+	bool bUpdated = false;
+	if (!States.IsEmpty() && IsStatusSnapshotStale(LockStateGenerationAtIssue))
+	{
+		UE_LOG(LogSourceControl, Log, TEXT("Discarding UpdateStatus states: a mutating operation ran while it was in flight"));
+	}
+	else
+	{
+		bUpdated = GitSourceControlUtils::UpdateCachedStates(States);
+	}
 
 	FGitSourceControlModule& GitSourceControl = FModuleManager::GetModuleChecked<FGitSourceControlModule>( "GitSourceControl" );
 	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
@@ -795,22 +974,23 @@ FName FGitCopyWorker::GetName() const
 
 bool FGitCopyWorker::Execute(FGitSourceControlCommand& InCommand)
 {
-	check(InCommand.Operation->GetName() == GetName());
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitCopyWorker::Execute);
 
-	// Copy or Move operation on a single file : Git does not need an explicit copy nor move,
-	// but after a Move the Editor create a redirector file with the old asset name that points to the new asset.
-	// The redirector needs to be committed with the new asset to perform a real rename.
-	// => the following is to "MarkForAdd" the redirector, but it still need to be committed by selecting the whole directory and "check-in"
-	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("add"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), InCommand.Files, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+	check(InCommand.Operation->GetName() == GetName());
+	
+	const TSharedRef<FCopy, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FCopy>(InCommand.Operation);
+	// Use the copy operation Destination file since the InCommand.Files is the source assets that will already be in git (added or otherwise)
+	const TArray<FString> FilesToAdd = { FPaths::ConvertRelativePathToFull(Operation->GetDestination()) };
+	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("add"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), FilesToAdd, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 
 	if (InCommand.bCommandSuccessful)
 	{
-		GitSourceControlUtils::CollectNewStates(InCommand.Files, States, EFileState::Added, ETreeState::Staged);
+		GitSourceControlUtils::CollectNewStates(FilesToAdd, States, EFileState::Added, ETreeState::Staged);
 	}
 	else
 	{
 		TMap<FString, FGitSourceControlState> UpdatedStates;
-		const bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
+		const bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, FilesToAdd, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 		if (bSuccess)
 		{
@@ -821,11 +1001,6 @@ bool FGitCopyWorker::Execute(FGitSourceControlCommand& InCommand)
 	return InCommand.bCommandSuccessful;
 }
 
-bool FGitCopyWorker::UpdateStates() const
-{
-	return GitSourceControlUtils::UpdateCachedStates(States);
-}
-
 FName FGitResolveWorker::GetName() const
 {
 	return "Resolve";
@@ -833,6 +1008,8 @@ FName FGitResolveWorker::GetName() const
 
 bool FGitResolveWorker::Execute( class FGitSourceControlCommand& InCommand )
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitResolveWorker::Execute);
+
 	check(InCommand.Operation->GetName() == GetName());
 
 	// mark the conflicting files as resolved:
@@ -851,11 +1028,6 @@ bool FGitResolveWorker::Execute( class FGitSourceControlCommand& InCommand )
 	return InCommand.bCommandSuccessful;
 }
 
-bool FGitResolveWorker::UpdateStates() const
-{
-	return GitSourceControlUtils::UpdateCachedStates(States);
-}
-
 #if ENGINE_MAJOR_VERSION == 5
 FName FGitMoveToChangelistWorker::GetName() const
 {
@@ -869,6 +1041,8 @@ bool FGitMoveToChangelistWorker::UpdateStates() const
 
 bool FGitMoveToChangelistWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitMoveToChangelistWorker::Execute);
+
 	check(InCommand.Operation->GetName() == GetName());
 
 	FGitSourceControlChangelist DestChangelist = InCommand.Changelist;
@@ -899,6 +1073,8 @@ FName FGitUpdateStagingWorker::GetName() const
 
 bool FGitUpdateStagingWorker::Execute(FGitSourceControlCommand& InCommand)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(FGitUpdateStagingWorker::Execute);
+
 	return GitSourceControlUtils::UpdateChangelistStateByCommand();
 }
 
@@ -906,6 +1082,7 @@ bool FGitUpdateStagingWorker::UpdateStates() const
 {
 	return true;
 }
+
 #endif
 
 #undef LOCTEXT_NAMESPACE

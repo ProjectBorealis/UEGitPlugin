@@ -12,6 +12,7 @@ FGitSourceControlRunner::FGitSourceControlRunner()
 {
 	bRunThread = true;
 	bRefreshSpawned = false;
+	PauseCount = 0;
 	StopEvent = FPlatformProcess::GetSynchEventFromPool(true);
 	Thread = FRunnableThread::Create(this, TEXT("GitSourceControlRunner"));
 }
@@ -40,46 +41,66 @@ uint32 FGitSourceControlRunner::Run()
 		{
 			break;
 		}
-		// If we're not running the task already
-		if (!bRefreshSpawned)
+		
+		if (!bRefreshSpawned && !IsPaused())
 		{
-			// Flag that we're running the task already
-			bRefreshSpawned = true;
-			const auto ExecuteResult = Async(EAsyncExecution::TaskGraphMainThread, [this] {
-				FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-				// Module not loaded, bail. Usually happens when editor is shutting down, and this prevents a crash from bad timing.
-				if (!GitSourceControl)
-				{
-					return ECommandResult::Failed;
-				}
-				FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-				TSharedRef<FGitFetch, ESPMode::ThreadSafe> RefreshOperation = ISourceControlOperation::Create<FGitFetch>();
-				RefreshOperation->bUpdateStatus = true;
-#if ENGINE_MAJOR_VERSION >= 5
-				const ECommandResult::Type Result = Provider.Execute(RefreshOperation, FSourceControlChangelistPtr(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
-					FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlRunner::OnSourceControlOperationComplete));
-#else
-				const ECommandResult::Type Result = Provider.Execute(RefreshOperation, FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
-					FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlRunner::OnSourceControlOperationComplete));
-#endif
-				return Result;
-				});
-			// Wait for result if not already completed
-			if (bRefreshSpawned && bRunThread)
+			AsyncTask(ENamedThreads::GameThread, []
 			{
-				// Get the result
-				ECommandResult::Type Result = ExecuteResult.Get();
-				// If still not completed,
-				if (bRefreshSpawned)
+				if (FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe())
 				{
-					// mark failures as done, successes have to complete
-					bRefreshSpawned = Result == ECommandResult::Succeeded;
+					GitSourceControl->GetProvider().TryStartBackgroundRefresh();
 				}
-			}
+			});
 		}
 	}
 
 	return 0;
+}
+
+void FGitSourceControlRunner::OnSourceControlOperationComplete(const FSourceControlOperationRef& InOperation, ECommandResult::Type InResult)
+{
+	if (CurrentRefreshOperation.Get() == &InOperation.Get())
+	{
+		CurrentRefreshOperation.Reset();
+		// Mark task as done
+		bRefreshSpawned = false;
+	}
+}
+
+bool FGitSourceControlRunner::TryStartRefresh()
+{
+	if (bRefreshSpawned || IsPaused())
+	{
+		return false;
+	}
+	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+	if (!GitSourceControl)
+	{
+		return false;
+	}
+	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
+
+	bRefreshSpawned = true;
+	TSharedRef<FGitFetch, ESPMode::ThreadSafe> RefreshOperation = ISourceControlOperation::Create<FGitFetch>();
+	RefreshOperation->bUpdateStatus = true;
+	CurrentRefreshOperation = RefreshOperation;
+
+#if ENGINE_MAJOR_VERSION >= 5
+	const ECommandResult::Type Result = Provider.Execute(RefreshOperation, FSourceControlChangelistPtr(),
+		FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
+		FSourceControlOperationComplete::CreateRaw(&Provider, &FGitSourceControlProvider::OnBackgroundRefreshComplete));
+#else
+	const ECommandResult::Type Result = Provider.Execute(RefreshOperation,
+		FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
+		FSourceControlOperationComplete::CreateRaw(&Provider, &FGitSourceControlProvider::OnBackgroundRefreshComplete));
+#endif
+	
+	if (Result != ECommandResult::Succeeded)
+	{
+		bRefreshSpawned = false;
+		CurrentRefreshOperation.Reset();
+	}
+	return Result == ECommandResult::Succeeded;
 }
 
 void FGitSourceControlRunner::Stop()
@@ -88,8 +109,34 @@ void FGitSourceControlRunner::Stop()
 	StopEvent->Trigger();
 }
 
-void FGitSourceControlRunner::OnSourceControlOperationComplete(const FSourceControlOperationRef& InOperation, ECommandResult::Type InResult)
+void FGitSourceControlRunner::Pause()
 {
-	// Mark task as done
-	bRefreshSpawned = false;
+	++PauseCount;
+}
+
+void FGitSourceControlRunner::Resume()
+{
+	if(PauseCount > 0) 
+	{
+		--PauseCount;
+	}
+}
+
+bool FGitSourceControlRunner::IsPaused() const
+{
+	return PauseCount.load() > 0;
+}
+
+void FGitSourceControlRunner::CancelCurrentRefresh()
+{
+	if (!CurrentRefreshOperation.IsValid())
+	{
+		return;
+	}
+	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+	if (!GitSourceControl)
+	{
+		return;
+	}
+	GitSourceControl->GetProvider().CancelOperation(CurrentRefreshOperation.ToSharedRef());
 }
